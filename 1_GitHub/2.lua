@@ -771,13 +771,13 @@ local MasterLoginUI = (function()
                 add(crown, 24, 10, 34, 34, 5)
 
                 local titleTag = make("TextBlock", data.container)
-                titleTag:SetText("VIP SYSTEM PORTAL")
+                titleTag:SetText("VIP ACCESS PORTAL")
                 setTextStyle(titleTag, 19, color(1.0, 0.86, 0.0, 1.0))
                 visibility(titleTag, passive)
                 add(titleTag, 62, 14, 280, 26, 5)
 
                 local subTag = make("TextBlock", data.container)
-                subTag:SetText("AdnanOp_3 | VIP ACCESS")
+                subTag:SetText("AdnanOp_3  •  SECURE LICENSE ACCESS")
                 setTextStyle(subTag, 10, color(0.85, 0.85, 0.85, 0.9))
                 visibility(subTag, passive)
                 add(subTag, 63, 40, 280, 16, 5)
@@ -817,7 +817,7 @@ local MasterLoginUI = (function()
 
                 -- 6. Instructional Text
                 local enterKeyLabel = make("TextBlock", data.container)
-                enterKeyLabel:SetText("Enter your licensed access key to unlock features")
+                enterKeyLabel:SetText("Enter your VIP license key to unlock all premium features")
                 setTextStyle(enterKeyLabel, 11, color(0.9, 0.9, 0.9, 1.0))
                 visibility(enterKeyLabel, passive)
                 add(enterKeyLabel, 26, 68, W - 52, 18, 5)
@@ -838,9 +838,13 @@ local MasterLoginUI = (function()
                 visibility(inputBg, passive)
                 add(inputBg, 26, 90, W - 52, 40, 6)
 
-                -- Actual Input Field
+                -- Actual Input Field (auto-fills the saved key so the user only verifies + clicks)
+                local savedKey = ""
+                pcall(function()
+                    if type(_G.LoadLoginKey) == "function" then savedKey = _G.LoadLoginKey() or "" end
+                end)
                 data.input = make("EditableTextBox", data.container)
-                data.input:SetText("")
+                data.input:SetText(savedKey)
                 setTextStyle(data.input, 14, color(1.0, 1.0, 1.0, 1.0))
                 pcall(function() data.input:SetHintText("Paste your VIP license key here...") end)
                 visibility(data.input, visibleEnum)
@@ -864,9 +868,14 @@ local MasterLoginUI = (function()
                 add(buyText, 36, 144, W - 72, 18, 7)
 
                 -- 9. Status Text
+                local startStatus = UI._status
+                if savedKey ~= "" then
+                    startStatus = "Saved key loaded - verify and tap Verify & Unlock"
+                end
+                UI._status = startStatus
                 data.status = make("TextBlock", data.container)
-                data.status:SetText("◆  " .. UI._status)
-                data.deliveredStatus = UI._status
+                data.status:SetText("◆  " .. startStatus)
+                data.deliveredStatus = startStatus
                 setTextStyle(data.status, 11, color(0.9, 0.9, 0.9, 1.0))
                 visibility(data.status, passive)
                 pcall(function() data.status:SetAutoWrapText(true) end)
@@ -887,7 +896,7 @@ local MasterLoginUI = (function()
                 visibility(data.button, visibleEnum)
 
                 local label = make("TextBlock", data.button)
-                label:SetText("★  AUTHENTICATE NOW  ->")
+                label:SetText("★  VERIFY & UNLOCK  →")
                 setTextStyle(label, 15, color(0.02, 0.02, 0.02, 1.0))
                 visibility(label, passive)
                 data.button:AddChild(label)
@@ -910,6 +919,9 @@ local MasterLoginUI = (function()
                     end
                     key = key:match("^%s*(.-)%s*$")
                     if key == "" or #key > 512 then UI.SetStatus("Enter a valid key"); return end
+                    pcall(function()
+                        if type(_G.SaveLoginKey) == "function" then _G.SaveLoginKey(key) end
+                    end)
                     local submitOK = pcall(data.onSubmit, key)
                     if not submitOK then UI.SetBusy(false); UI.SetStatus("Login could not start") end
                 end)
@@ -7051,7 +7063,44 @@ local function GetConfigPaths(fileName)
 end
 
 local ConfigFileName = "AdnanOp_3_settings.txt"
+local LoginKeyFileName = "AdnanOp_3_key.txt"
 _G.LastConfigSaveStr = ""
+
+-- Login key persistence: the key is saved after a submit and re-loaded on the
+-- next launch so the user only has to verify and tap Authenticate.
+_G.LoadLoginKey = function()
+    local key = ""
+    pcall(function()
+        for _, path in ipairs(GetConfigPaths(LoginKeyFileName)) do
+            local file = io.open(path, "r")
+            if file then
+                local content = file:read("*a")
+                file:close()
+                if content then
+                    key = (content:match("^%s*(.-)%s*$")) or ""
+                end
+                break
+            end
+        end
+    end)
+    return key
+end
+
+_G.SaveLoginKey = function(key)
+    pcall(function()
+        if type(key) ~= "string" then return end
+        key = key:match("^%s*(.-)%s*$") or ""
+        if key == "" then return end
+        for _, path in ipairs(GetConfigPaths(LoginKeyFileName)) do
+            local file = io.open(path, "w")
+            if file then
+                file:write(key)
+                file:close()
+                break
+            end
+        end
+    end)
+end
 
 _G.SaveModSettings = function()
     pcall(function()
@@ -7668,10 +7717,11 @@ local function MainLoop()
     end
     
     local FakeTextMap = {
-        [999000] = T("♛AdnanOp_3♛"),
+        [999000] = T(" "),
         [999001] = T("♛V2 ESP♛"),
         [999003] = T("♛V2 AIMBOT♛"),
         [999004] = T("♛PREMIUM SKINS♛"),
+        [999005] = T("♛EXTRA♛"),
     }
 
     if LocUtil and not LocUtil._IsModMenuHooked_V2 then
@@ -7714,7 +7764,6 @@ local function MainLoop()
             { Key = "ModMenu_ESP7_Ex", UI = AliasMap.TitleSwitcher, Text = T("ESP (Enemy Info)"), ExpandIndex = 0, GetFunc = function() return _G.LexusConfig.EspLoai7 end, SetFunc = function(c,v) _G.LexusConfig.EspLoai7 = v return true end },
             { Key = "ModMenu_ESP7_SoLuong", UI = AliasMap.Switcher, Text = T("   Enemy Range"), ExpandHandle = "ModMenu_ESP7_Ex", GetFunc = function() return _G.LexusConfig.Esp7_SoLuong end, SetFunc = function(c,v) _G.LexusConfig.Esp7_SoLuong = v return true end },
             { Key = "ModMenu_ESP5", UI = AliasMap.Switcher, Text = T("ESP BOX"), GetFunc = function() return _G.LexusConfig.EspLoai5 end, SetFunc = function(c,v) _G.LexusConfig.EspLoai5 = v return true end },
-            { Key = "ModMenu_ColorBodyNew", UI = AliasMap.Switcher, Text = T("ENGINE CHAMS (Red/Green)"), GetFunc = function() return _G.LexusConfig.ColorBodyNew end, SetFunc = function(c,v) _G.LexusConfig.ColorBodyNew = v return true end },
         }
 
         local StackCombat = {
@@ -7830,6 +7879,15 @@ local function MainLoop()
             { Key = "ModMenu_SkinAttachment", UI = AliasMap.TitleSwitcher, Text = T("Attachment Skin"), ExpandIndex = 0, GetFunc = function() return _G.LexusConfig.SkinAttachment end, SetFunc = function(c,v) _G.LexusConfig.SkinAttachment = v return true end },
         }
 
+        -- EXTRA tab: standalone quality-of-life features.
+        local StackExtra = {
+            { Key = "ModMenu_Extra_Chams", UI = AliasMap.Switcher, Text = T("ENGINE CHAMS (Red/Green)"), GetFunc = function() return _G.LexusConfig.ColorBodyNew end, SetFunc = function(c,v) _G.LexusConfig.ColorBodyNew = v return true end },
+            { Key = "ModMenu_Extra_Ipad", UI = AliasMap.TitleSwitcher, Text = T("IPAD VIEW (Wide FOV)"), ExpandIndex = 0, GetFunc = function() return _G.LexusConfig.IpadView end, SetFunc = function(c,v) _G.LexusConfig.IpadView = v return true end },
+            { Key = "ModMenu_Extra_IpadFOV", UI = AliasMap.Slider, Text = T("   iPad View FOV (90-130)"), ExpandHandle = "ModMenu_Extra_Ipad", MinValue = 90, MaxValue = 130, min = 90, max = 130, Min = 90, Max = 130, GetFunc = function() return math.floor((_G.LexusState.CustomTextData and _G.LexusState.CustomTextData.IpadViewFOV) or 120) end, SetFunc = function(c,v) local val = math.floor(v+0.5); if val < 90 then val = 90 end; if val > 130 then val = 130 end; if _G.LexusState.CustomTextData then _G.LexusState.CustomTextData.IpadViewFOV = val end; return true end },
+            { Key = "ModMenu_Extra_Glow", UI = AliasMap.TitleSwitcher, Text = T("WEAPON GLOW"), ExpandIndex = 0, GetFunc = function() return _G.LexusConfig.WeaponGlow end, SetFunc = function(c,v) _G.LexusConfig.WeaponGlow = v return true end },
+            { Key = "ModMenu_Extra_GlowThickness", UI = AliasMap.Slider, Text = T("   Glow Thickness (1-10)"), ExpandHandle = "ModMenu_Extra_Glow", MinValue = 1, MaxValue = 10, min = 1, max = 10, Min = 1, Max = 10, GetFunc = function() return math.floor((_G.LexusState.CustomTextData and _G.LexusState.CustomTextData.WeaponGlowThickness) or 3) end, SetFunc = function(c,v) local val = math.floor(v+0.5); if val < 1 then val = 1 end; if val > 10 then val = 10 end; if _G.LexusState.CustomTextData then _G.LexusState.CustomTextData.WeaponGlowThickness = val end; return true end },
+        }
+
         SettingPageDefine.ModMenu = {
             Key = "ModMenu",
             Text = 999000,
@@ -7838,10 +7896,11 @@ local function MainLoop()
                 { Key = "Cat_ESP", Text = 999001, Stack = StackESP },
                { Key = "Cat_Combat", Text = 999003, Stack = StackCombat },
                 { Key = "Cat_Skin", Text = 999004, Stack = StackSkin },
+                { Key = "Cat_Extra", Text = 999005, Stack = StackExtra },
             }
         }
 
-        table.insert(SettingCatalog, 1, SettingPageDefine.ModMenu)
+        table.insert(SettingCatalog, SettingPageDefine.ModMenu)
     end
 
     local UIManager = _G.UIManager
@@ -7863,7 +7922,7 @@ local function MainLoop()
                             end
                         end
                         if not hasModMenu then
-                            table.insert(catalog, 1, SettingPageDefine.ModMenu)
+                            table.insert(catalog, SettingPageDefine.ModMenu)
                         end
                     end
                 end
@@ -7880,54 +7939,22 @@ _G.LexusState = _G.LexusState or { MenuStep = 0 }
 
 local function ShowLexusVIPMenu()
     if _G.LexusMenuAlreadyShown then return end
-    if _G.LexusState.MenuStep ~= 0 then return end
+    _G.LexusMenuAlreadyShown = true
+    _G.LexusState.MenuStep = 99
 
+    -- Inject the menu immediately so it is always available in game settings.
+    pcall(function() _G.InitModMenuTab() end)
+    pcall(function()
+        Notify("VIP MOD MENU ADDED!\nOpen Settings (Gear icon) -> VIP MOD MENU (bottom of the list) to toggle features.")
+    end)
+
+    -- Single welcome popup. The old Telegram / join-channel popup was removed.
     pcall(function()
         local Msg = require("client.slua.logic.common.logic_common_msg_box")
         if not Msg or not Msg.Show then return end
-
-        local function Step_ScamAlert()
-            local title = "AdnanOp_3 PAK FILE"
-            local content = "AdnanOp_3 MOD\n=======================\nTELEGRAM - https://t.me/AdnanOp_3\nOWNER - @AdnanOp_3\n======================="
-            local btn1 = "JOIN"
-            local btn2 = "CLOSE"
-            Msg.Show(1, title, content,
-                function()
-                    local Web = require("client.slua.logic.url.logic_webview_sdk")
-                    if Web and Web.OpenURL then
-                        Web:OpenURL("https://t.me/AdnanOp_3")
-                    end
-                end,
-                function() end, btn1, btn2)
-            _G.LexusState.MenuStep = 99
-            _G.LexusMenuAlreadyShown = true
-        end
-
-        local function Step_Welcome()
-            local title = "FURY"
-            local content = "OK"
-            local btn1 = "OK"
-            local btn2 = "CLOSE"
-            Msg.Show(1, title, content,
-                function()
-                    _G.InitModMenuTab()
-                    Notify("VIP MOD MENU ADDED!\nOpen Settings (Gear icon) -> VIP MOD MENU to toggle features.")
-                    Step_ScamAlert()
-                end,
-                function() end, btn1, btn2)
-        end
-
-        local function Step_SelectLanguage()
-            Msg.Show(2, "FuryStore - @AdnanOp_3",
-                "AdnanOp_3\nFURY\nhttps://t.me/AdnanOp_3\nOwner ---> @AdnanOp_3",
-                function()
-                    _G.LexusLang = "EN"
-                    Step_Welcome()
-                end, "NO", "OK")
-        end
-
-        _G.LexusState.MenuStep = 1
-        Step_SelectLanguage()
+        Msg.Show(1, "FURY VIP",
+            "VIP MOD MENU IS READY\n\nOpen Settings (Gear icon) -> VIP MOD MENU (bottom of the list) to toggle features.",
+            function() end, function() end, "GOT IT", "CLOSE")
     end)
 end
 
