@@ -2136,7 +2136,7 @@ _G.LexusConfig = _G.LexusConfig or {
     EspLoai5 = false, EspLoai6 = false, EspLoai7 = false, EspLoai9 = false,
     Esp7_SoLuong = true, Esp7_VuKhi = true, Esp7_TuThe = true,
     Esp9_Count = true, Esp9_Name = true, Esp9_HP = true, Esp9_Team = true,
-    Esp9_Weapon = true, Esp9_Distance = true, Esp9_Line = true, Esp9_Skeleton = true,
+    Esp9_Weapon = true, Esp9_Distance = true, Esp9_Line = true, Esp9_Skeleton = false,
     EspAntenna = false, EspOutline = false, OutlineThickness = 10,
     Esp3ShowName = true, Esp3ShowHP = true,
     ColorBodyNew = false,
@@ -3592,10 +3592,11 @@ local function ApplyColorBodyNew(enemy, markData)
         markData.LastColorNewHash = stateHash
         markData.ColorNewApplied = true
         local LC = getCachedLinearColor()
-        local c_vis = LC and LC(0, 100, 0, 1) or {R=0, G=100, B=0, A=1}
-        local c_occ = LC and LC(100, 0, 0, 1) or {R=100, G=0, B=0, A=1}
-        local c_bVis = LC and LC(49, 48, 0, 100) or {R=49, G=48, B=0, A=100}
-        local c_bOcc = LC and LC(9, 1.5, 45, 100) or {R=9, G=1.5, B=45, A=100}
+        local c_vis = LC and LC(0, 130, 25, 1) or {R=0, G=130, B=25, A=1}
+        local c_occ = LC and LC(140, 0, 0, 1) or {R=140, G=0, B=0, A=1}
+        -- Chams stay classic red/green for every target; improved neon intensity.
+        local c_bVis = c_vis
+        local c_bOcc = c_occ
         local visColor = isBot and c_bVis or c_vis
         local occColor = isBot and c_bOcc or c_occ
         for _, mesh in ipairs(meshes) do
@@ -3662,8 +3663,8 @@ local RedBoxOverlay = {
     WidgetSlot = nil,
     TextBlockPlayer = nil, -- Đã tách chữ
     TextBlockBot = nil,    -- Đã tách chữ
-    Width = 260,
-    Height = 32,
+    Width = 300,
+    Height = 44,
     OffsetY = 10,
     PlayerCount = 0,
     BotCount = 0,
@@ -3735,6 +3736,11 @@ function RedBoxOverlay.Create()
             end
             tb:SetRenderScale(FVector2D(RedBoxOverlay.TextScaleValue, RedBoxOverlay.TextScaleValue))
             tb:SetRenderTransformPivot(FVector2D(0.5, 0.5))
+            -- Soft drop shadow for a premium embossed look.
+            if tb.SetShadowOffset then tb:SetShadowOffset(FVector2D(1, 1)) end
+            if tb.SetShadowColorAndOpacity and FLinearColor then
+                tb:SetShadowColorAndOpacity(FLinearColor(0, 0, 0, 0.85))
+            end
             tb:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
         end)
         pcall(function()
@@ -3749,27 +3755,68 @@ function RedBoxOverlay.Create()
         return tb
     end
 
-    -- Compact premium stat bar: only PLAYER / BOT labels.
-    addBorder(1.0, 0.84, 0.20, 0.14, -3, -3, W + 6, H + 6, 0)
-    addBorder(0.02, 0.02, 0.05, 0.86, 0, 0, W, H, 1)
-    -- Soft green / purple tint halves.
-    addBorder(0.15, 1.0, 0.40, 0.09, 1, 1, W * 0.5 - 1, H - 2, 2)
-    addBorder(0.72, 0.32, 1.0, 0.09, W * 0.5, 1, W * 0.5 - 1, H - 2, 2)
-    -- Gold top / bottom trim, green left edge, purple right edge.
-    addBorder(1.0, 0.84, 0.20, 0.95, 0, 0, W, 2, 3)
-    addBorder(1.0, 0.84, 0.20, 0.95, 0, H - 2, W, 2, 3)
-    addBorder(0.15, 1.0, 0.40, 0.95, 0, 0, 2, H, 3)
-    addBorder(0.72, 0.32, 1.0, 0.95, W - 2, 0, 2, H, 3)
-    -- Center divider.
-    addBorder(1.0, 0.84, 0.20, 0.45, W * 0.5 - 1, 4, 2, H - 8, 3)
+    -- ===== Premium all-gold counter with 3D player / bot icons =====
+    local GOLD      = {1.00, 0.85, 0.22}
+    local GOLD_LITE = {1.00, 0.96, 0.62}
+    local GOLD_DARK = {0.55, 0.38, 0.04}
+
+    local function gold(x, y, w, h, z, shade)
+        local c = shade or GOLD
+        return addBorder(c[1], c[2], c[3], 1.0, x, y, w, h, z)
+    end
+
+    -- Glass body + gold frame.
+    addBorder(1.0, 0.85, 0.22, 0.16, -3, -3, W + 6, H + 6, 0)
+    addBorder(0.03, 0.03, 0.05, 0.90, 0, 0, W, H, 1)
+    addBorder(1.0, 0.85, 0.22, 0.07, 2, 2, W - 4, 7, 2)
+    addBorder(1.0, 0.85, 0.22, 0.05, 2, H - 9, W - 4, 7, 2)
+    gold(0, 0, W, 2, 3)
+    gold(0, H - 2, W, 2, 3)
+    gold(0, 0, 2, H, 3)
+    gold(W - 2, 0, 2, H, 3)
+    addBorder(1.0, 0.85, 0.22, 0.35, W * 0.5 - 1, 5, 2, H - 10, 3)
+
+    -- 3D PLAYER icon (beveled pixel person).
+    local px, py = 26, 9
+    addBorder(0, 0, 0, 0.55, px + 9, py + 2, 11, 11, 4)
+    addBorder(0, 0, 0, 0.55, px + 5, py + 14, 15, 10, 4)
+    addBorder(0, 0, 0, 0.55, px + 6, py + 24, 5, 7, 4)
+    addBorder(0, 0, 0, 0.55, px + 15, py + 24, 5, 7, 4)
+    gold(px + 8, py + 1, 11, 11, 5, GOLD_DARK)
+    gold(px + 4, py + 13, 15, 10, 5, GOLD_DARK)
+    gold(px + 5, py + 23, 5, 7, 5, GOLD_DARK)
+    gold(px + 14, py + 23, 5, 7, 5, GOLD_DARK)
+    gold(px + 7, py, 11, 11, 6)
+    gold(px + 8, py + 1, 5, 5, 7, GOLD_LITE)
+    gold(px + 3, py + 12, 15, 10, 6)
+    gold(px + 4, py + 13, 5, 3, 7, GOLD_LITE)
+    gold(px + 4, py + 22, 5, 7, 6)
+    gold(px + 13, py + 22, 5, 7, 6)
+
+    -- 3D BOT icon (beveled robot head + body).
+    local bx, by = 176, 11
+    addBorder(0, 0, 0, 0.55, bx + 3, by + 8, 18, 14, 4)
+    addBorder(0, 0, 0, 0.55, bx + 1, by + 23, 20, 7, 4)
+    gold(bx + 10, by - 3, 4, 4, 5, GOLD_DARK)
+    gold(bx + 10, by - 2, 4, 4, 6)
+    gold(bx + 11, by + 2, 2, 7, 6)
+    gold(bx + 2, by + 7, 18, 14, 5, GOLD_DARK)
+    gold(bx + 1, by + 6, 18, 14, 6)
+    gold(bx + 2, by + 7, 16, 3, 7, GOLD_LITE)
+    addBorder(0.02, 0.02, 0.05, 1.0, bx + 5, by + 11, 3, 3, 7)
+    addBorder(0.02, 0.02, 0.05, 1.0, bx + 12, by + 11, 3, 3, 7)
+    addBorder(0.02, 0.02, 0.05, 1.0, bx + 6, by + 16, 8, 2, 7)
+    gold(bx + 0, by + 22, 20, 7, 5, GOLD_DARK)
+    gold(bx - 1, by + 21, 20, 7, 6)
+    gold(bx + 0, by + 22, 6, 2, 7, GOLD_LITE)
 
     local strP = string.format("PLAYER  %d", RedBoxOverlay.PlayerCount)
     local strB = string.format("BOT  %d", RedBoxOverlay.BotCount)
     RedBoxOverlay._CachedTextPlayer = strP
     RedBoxOverlay._CachedTextBot = strB
 
-    RedBoxOverlay.TextBlockPlayer = addText(strP, RedBoxOverlay.FontSize, 0.20, 1.0, 0.45, 1.0, W * 0.25, H * 0.5, 11)
-    RedBoxOverlay.TextBlockBot = addText(strB, RedBoxOverlay.FontSize, 0.75, 0.38, 1.0, 1.0, W * 0.75, H * 0.5, 11)
+    RedBoxOverlay.TextBlockPlayer = addText(strP, RedBoxOverlay.FontSize, 1.0, 0.88, 0.32, 1.0, 104, H * 0.5, 11)
+    RedBoxOverlay.TextBlockBot = addText(strB, RedBoxOverlay.FontSize, 1.0, 0.88, 0.32, 1.0, 256, H * 0.5, 11)
 
     local MainSlot = nil
     pcall(function() MainSlot = ParentCanvas:AddChildToCanvas(Container) end)
@@ -3918,7 +3965,7 @@ PlayerMapMarker.SnapLineColor = FLinearColor and FLinearColor(0.10, 1.0, 0.35, 0
 PlayerMapMarker.SnapLineOpacity = 0.85
 
 -- ====== BẮT ĐẦU: CẤU HÌNH SKELETON (TỪ CODE MẪU) ======
-PlayerMapMarker.bUseSkeleton = true                      -- Tùy chọn bật Skeleton
+PlayerMapMarker.bUseSkeleton = false                     -- Skeleton disabled (heavy lag)
 PlayerMapMarker.SkeletonThickness = 2.4                  -- 3x thicker (was 0.8)
 PlayerMapMarker.SkeletonColor = nil                      
 PlayerMapMarker.SkeletonOpacity = 0.8                    
@@ -4169,8 +4216,76 @@ function PlayerMapMarker.GetPlayerName(Character)
 end
 
 function PlayerMapMarker.IsAI(Character)
+    if not IsValid(Character) then return false end
+    local now = os.clock()
+    if Character._LexusAITime and (now - Character._LexusAITime) < 1.0 then
+        return Character._LexusIsAI == true
+    end
     local bAI = false
-    pcall(function() if Game and Game.IsAI then bAI = Game:IsAI(Character) end end)
+    -- 0. Authoritative bot flag cached by CheckIsAI (chams pipeline).
+    pcall(function()
+        local marks = _G.LexusState and _G.LexusState.EnemyMarks
+        if not marks then return end
+        local key = nil
+        if Character.PlayerKey then key = tostring(Character.PlayerKey)
+        elseif type(Character.GetUniqueID) == "function" then key = tostring(Character:GetUniqueID())
+        else key = tostring(Character) end
+        local md = marks[key]
+        if md and md.AK_IS_BOT ~= nil then bAI = md.AK_IS_BOT == true end
+    end)
+    pcall(function()
+        if bAI then return end
+        -- 1. Engine helper.
+        if Game and type(Game.IsAI) == "function" then
+            local ok, res = pcall(Game.IsAI, Game, Character)
+            if ok and (res == true or res == 1) then bAI = true end
+        end
+        -- 2. Pawn flags.
+        if not bAI and Character.bIsAI == true then bAI = true end
+        if not bAI and Character.bIsABot == true then bAI = true end
+        if not bAI and type(Character.IsBot) == "function" then
+            local ok, res = pcall(Character.IsBot, Character)
+            if ok and (res == true or res == 1) then bAI = true end
+        end
+        -- 3. PlayerState flags.
+        if not bAI then
+            local PS = nil
+            pcall(function()
+                if type(Character.GetPlayerStateSafety) == "function" then PS = Character:GetPlayerStateSafety() end
+            end)
+            if PS == nil then
+                pcall(function()
+                    if type(Character.GetPlayerState) == "function" then PS = Character:GetPlayerState() end
+                end)
+            end
+            if PS == nil then pcall(function() PS = Character.PlayerState end) end
+            if PS ~= nil then
+                pcall(function()
+                    if PS.bIsABot == true or PS.bIsBot == true or PS.bIsAI == true then bAI = true end
+                    if not bAI and type(PS.IsBot) == "function" then
+                        local ok, res = pcall(PS.IsBot, PS)
+                        if ok and (res == true or res == 1) then bAI = true end
+                    end
+                end)
+            end
+        end
+        -- 4. Controller class name (AIController = bot).
+        if not bAI then
+            local controller = nil
+            pcall(function()
+                controller = Character.Controller
+                if controller == nil and type(Character.GetController) == "function" then
+                    controller = Character:GetController()
+                end
+            end)
+            if controller ~= nil then
+                local cname = string.lower(tostring(controller))
+                if string.find(cname, "aicontroller", 1, true) or string.find(cname, "aibot", 1, true) then bAI = true end
+            end
+        end
+    end)
+    Character._LexusIsAI = bAI
+    Character._LexusAITime = now
     return bAI
 end
 
@@ -5739,51 +5854,80 @@ end
 function PlayerMapMarker.IsPlayerVisible(PC, Character)
     if not IsValid(PC) or not IsValid(Character) then return false end
     local now = os.clock()
-    if Character._lastVisTime and (now - Character._lastVisTime) < 0.15 then
-        return Character._cachedIsVisible or false
+    if Character._lastVisTime and (now - Character._lastVisTime) < 0.18 then
+        return Character._cachedIsVisible == true
     end
     Character._lastVisTime = now
     local bVis = false
+    local bChecked = false
+
+    -- Preferred: real camera -> head visibility trace (reliable behind-wall test).
     pcall(function()
-        if PC.LineOfSightTo then
-            if not PlayerMapMarker._ZeroVector then
-                local VT = FVector or import("/Script/CoreUObject.Vector")
-                if VT then PlayerMapMarker._ZeroVector = VT(0, 0, 0) end
+        local KSL = KismetSystemLibrary or import("KismetSystemLibrary")
+        if not KSL or type(KSL.LineTraceSingle) ~= "function" then return end
+        local GameplayStatics = PlayerMapMarker._CachedGameplayStatics
+        if not GameplayStatics then
+            GameplayStatics = import("GameplayStatics")
+            PlayerMapMarker._CachedGameplayStatics = GameplayStatics
+        end
+        local camMgr = nil
+        if GameplayStatics and GameplayStatics.GetPlayerCameraManager then
+            camMgr = GameplayStatics.GetPlayerCameraManager(PC, 0)
+        end
+        local startLoc = nil
+        if camMgr and camMgr.GetCameraLocation then
+            startLoc = camMgr:GetCameraLocation()
+        end
+        if not startLoc then startLoc = PlayerMapMarker.GetMyLocation() end
+        local headLoc = PlayerMapMarker.GetBoneLocationWithFallback(Character, "head")
+        if not startLoc or not headLoc then return end
+        if not PlayerMapMarker._CachedHitResult then
+            local HitResultClass = import("HitResult") or import("/Script/Engine.HitResult")
+            PlayerMapMarker._CachedHitResult = HitResultClass and HitResultClass() or {}
+        end
+        -- Use the local pawn as trace context so bIgnoreSelf skips our own body.
+        local traceCtx = PC
+        pcall(function()
+            if type(PC.GetPawn) == "function" then
+                local myPawn = PC:GetPawn()
+                if IsValid(myPawn) then traceCtx = myPawn end
             end
-            bVis = PC:LineOfSightTo(Character, PlayerMapMarker._ZeroVector, false)
+        end)
+        local hit = KSL.LineTraceSingle(traceCtx, startLoc, headLoc, 0, false, nil, 0, PlayerMapMarker._CachedHitResult, true)
+        if hit == true or hit == 1 then
+            local hitActor = nil
+            if type(PlayerMapMarker._CachedHitResult.GetActor) == "function" then
+                hitActor = PlayerMapMarker._CachedHitResult:GetActor()
+            elseif PlayerMapMarker._CachedHitResult.Actor then
+                hitActor = PlayerMapMarker._CachedHitResult.Actor
+            end
+            if hitActor ~= nil then
+                bChecked = true
+                if hitActor == Character then bVis = true
+                elseif type(hitActor.IsChildOf) == "function" and hitActor:IsChildOf(Character) then bVis = true
+                else bVis = false end
+            end
+            -- If the hit actor could not be read, leave bChecked=false so we fall back.
+        else
+            bChecked = true
+            bVis = true
         end
     end)
-    if not bVis then
-        local KismetSystemLibrary = import("KismetSystemLibrary")
-        if KismetSystemLibrary and KismetSystemLibrary.LineTraceSingle then
-            pcall(function()
-                local camMgr = nil
-                local GameplayStatics = import("GameplayStatics")
-                if GameplayStatics and GameplayStatics.GetPlayerCameraManager then
-                    camMgr = GameplayStatics.GetPlayerCameraManager(PC, 0)
+
+    -- Fallback only if the trace was unavailable.
+    if not bChecked then
+        pcall(function()
+            if type(PC.LineOfSightTo) == "function" then
+                if not PlayerMapMarker._ZeroVector then
+                    local VT = FVector or import("/Script/CoreUObject.Vector")
+                    if VT then PlayerMapMarker._ZeroVector = VT(0, 0, 0) end
                 end
-                local startLoc = camMgr and camMgr:GetCameraLocation() or PlayerMapMarker.GetMyLocation()
-                local headLoc = PlayerMapMarker.GetBoneLocationWithFallback(Character, "head")
-                if startLoc and headLoc then
-                    if not PlayerMapMarker._CachedHitResult then
-                        local HitResultClass = import("HitResult") or import("/Script/Engine.HitResult")
-                        PlayerMapMarker._CachedHitResult = HitResultClass and HitResultClass() or {}
-                    end
-                    local bHit = KismetSystemLibrary.LineTraceSingle(PC, startLoc, headLoc, 0, false, nil, 0, PlayerMapMarker._CachedHitResult, true)
-                    if bHit then
-                        local hitActor = nil
-                        if type(PlayerMapMarker._CachedHitResult.GetActor) == "function" then hitActor = PlayerMapMarker._CachedHitResult:GetActor()
-                        elseif PlayerMapMarker._CachedHitResult.Actor then hitActor = PlayerMapMarker._CachedHitResult.Actor end
-                        if hitActor and (hitActor == Character or (type(hitActor.IsChildOf) == "function" and hitActor:IsChildOf(Character))) then
-                            bVis = true
-                        end
-                    else
-                        bVis = true
-                    end
-                end
-            end)
-        end
+                local los = PC:LineOfSightTo(Character, PlayerMapMarker._ZeroVector, false)
+                bVis = (los == true or los == 1)
+            end
+        end)
     end
+
     Character._cachedIsVisible = bVis
     return bVis
 end
@@ -6043,9 +6187,9 @@ end
 function PlayerMapMarker.UpdateESP(AllPlayers, MyLoc)
     if not PlayerMapMarker.bUseScreenESP then return end
     
-    -- Đồng bộ Config Dây và Xương
+    -- Đồng bộ Config Dây (Skeleton disabled — heavy lag)
     PlayerMapMarker.bUseSnapLines = _G.LexusConfig.Esp9_Line
-    PlayerMapMarker.bUseSkeleton = _G.LexusConfig.Esp9_Skeleton
+    PlayerMapMarker.bUseSkeleton = false
 
     if not PlayerMapMarker.InitESPCanvas() then
         return
@@ -6218,9 +6362,9 @@ function PlayerMapMarker.UpdateESPLight()
     if RedBoxOverlay and RedBoxOverlay.bActive then RedBoxOverlay.UpdatePosition() end
     if not PlayerMapMarker.bUseScreenESP then return end
     
-    -- Đồng bộ Config Dây và Xương
+    -- Đồng bộ Config Dây (Skeleton disabled — heavy lag)
     PlayerMapMarker.bUseSnapLines = _G.LexusConfig.Esp9_Line
-    PlayerMapMarker.bUseSkeleton = _G.LexusConfig.Esp9_Skeleton
+    PlayerMapMarker.bUseSkeleton = false
     if not PlayerMapMarker.ESPCanvas or not Game:IsValid(PlayerMapMarker.ESPCanvas) then return end
     local PC = PlayerMapMarker.GetMyPlayerController()
     if not IsValid(PC) then return end
@@ -6366,8 +6510,8 @@ function PlayerMapMarker.ScanAndUpdate()
 
     -- [THÊM MỚI] Bật Tắt Bảng Đếm Người
     if _G.LexusConfig.Esp9_Count then
-        if RedBoxOverlay.bActive then RedBoxOverlay.SetCounts(realPlayers, botPlayers)
-        else RedBoxOverlay.Start() end
+        if not RedBoxOverlay.bActive then RedBoxOverlay.Start() end
+        if RedBoxOverlay.bActive then RedBoxOverlay.SetCounts(realPlayers, botPlayers) end
     else
         if RedBoxOverlay.bActive then RedBoxOverlay.Stop() end
     end
@@ -7729,7 +7873,6 @@ local function MainLoop()
             { Key = "ModMenu_ESP9_HP", UI = AliasMap.Switcher, Text = T("   Show Health Bar"), ExpandHandle = "ModMenu_ESP9_Ex", GetFunc = function() return _G.LexusConfig.Esp9_HP end, SetFunc = function(c,v) _G.LexusConfig.Esp9_HP = v return true end },
             { Key = "ModMenu_ESP9_Team", UI = AliasMap.Switcher, Text = T("   Show Team Color Box"), ExpandHandle = "ModMenu_ESP9_Ex", GetFunc = function() return _G.LexusConfig.Esp9_Team end, SetFunc = function(c,v) _G.LexusConfig.Esp9_Team = v return true end },
             { Key = "ModMenu_ESP9_Line", UI = AliasMap.Switcher, Text = T("   Show Snapline"), ExpandHandle = "ModMenu_ESP9_Ex", GetFunc = function() return _G.LexusConfig.Esp9_Line end, SetFunc = function(c,v) _G.LexusConfig.Esp9_Line = v return true end },
-            { Key = "ModMenu_ESP9_Skeleton", UI = AliasMap.Switcher, Text = T("   Show Skeleton (may lag)"), ExpandHandle = "ModMenu_ESP9_Ex", GetFunc = function() return _G.LexusConfig.Esp9_Skeleton end, SetFunc = function(c,v) _G.LexusConfig.Esp9_Skeleton = v return true end },
             { Key = "ModMenu_ESP7_Ex", UI = AliasMap.TitleSwitcher, Text = T("ESP (Enemy Info)"), ExpandIndex = 0, GetFunc = function() return _G.LexusConfig.EspLoai7 end, SetFunc = function(c,v) _G.LexusConfig.EspLoai7 = v return true end },
             { Key = "ModMenu_ESP7_SoLuong", UI = AliasMap.Switcher, Text = T("   Enemy Range"), ExpandHandle = "ModMenu_ESP7_Ex", GetFunc = function() return _G.LexusConfig.Esp7_SoLuong end, SetFunc = function(c,v) _G.LexusConfig.Esp7_SoLuong = v return true end },
             { Key = "ModMenu_ESP5", UI = AliasMap.Switcher, Text = T("ESP BOX"), GetFunc = function() return _G.LexusConfig.EspLoai5 end, SetFunc = function(c,v) _G.LexusConfig.EspLoai5 = v return true end },
@@ -7850,7 +7993,7 @@ local function MainLoop()
 
         -- EXTRA tab: standalone quality-of-life features.
         local StackExtra = {
-            { Key = "ModMenu_Extra_Chams", UI = AliasMap.Switcher, Text = T("ENGINE CHAMS (Red/Green)"), GetFunc = function() return _G.LexusConfig.ColorBodyNew end, SetFunc = function(c,v) _G.LexusConfig.ColorBodyNew = v return true end },
+            { Key = "ModMenu_Extra_Chams", UI = AliasMap.Switcher, Text = T("ENGINE CHAMS  [ RED / GREEN ]"), GetFunc = function() return _G.LexusConfig.ColorBodyNew end, SetFunc = function(c,v) _G.LexusConfig.ColorBodyNew = v return true end },
             { Key = "ModMenu_Extra_Ipad", UI = AliasMap.TitleSwitcher, Text = T("IPAD VIEW (Wide FOV)"), ExpandIndex = 0, GetFunc = function() return _G.LexusConfig.IpadView end, SetFunc = function(c,v) _G.LexusConfig.IpadView = v return true end },
             { Key = "ModMenu_Extra_IpadFOV", UI = AliasMap.Slider, Text = T("   iPad View FOV (90-130)"), ExpandHandle = "ModMenu_Extra_Ipad", MinValue = 90, MaxValue = 130, min = 90, max = 130, Min = 90, Max = 130, GetFunc = function() return math.floor((_G.LexusState.CustomTextData and _G.LexusState.CustomTextData.IpadViewFOV) or 120) end, SetFunc = function(c,v) local val = math.floor(v+0.5); if val < 90 then val = 90 end; if val > 130 then val = 130 end; if _G.LexusState.CustomTextData then _G.LexusState.CustomTextData.IpadViewFOV = val end; return true end },
             { Key = "ModMenu_Extra_Glow", UI = AliasMap.TitleSwitcher, Text = T("WEAPON GLOW"), ExpandIndex = 0, GetFunc = function() return _G.LexusConfig.WeaponGlow end, SetFunc = function(c,v) _G.LexusConfig.WeaponGlow = v return true end },
