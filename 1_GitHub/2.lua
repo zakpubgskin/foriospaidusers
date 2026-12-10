@@ -3662,8 +3662,8 @@ local RedBoxOverlay = {
     WidgetSlot = nil,
     TextBlockPlayer = nil, -- Đã tách chữ
     TextBlockBot = nil,    -- Đã tách chữ
-    Width = 300,
-    Height = 46,
+    Width = 260,
+    Height = 32,
     OffsetY = 10,
     PlayerCount = 0,
     BotCount = 0,
@@ -3749,26 +3749,27 @@ function RedBoxOverlay.Create()
         return tb
     end
 
-    -- Outer gold glow, dark panel, gold frame and center divider.
-    addBorder(1.0, 0.82, 0.15, 0.18, -3, -3, W + 6, H + 6, 0)
-    addBorder(0.03, 0.03, 0.06, 0.90, 0, 0, W, H, 1)
-    addBorder(1.0, 0.82, 0.15, 0.95, 0, 0, W, 2, 2)
-    addBorder(1.0, 0.82, 0.15, 0.95, 0, H - 2, W, 2, 2)
-    addBorder(1.0, 0.82, 0.15, 0.95, 0, 0, 2, H, 2)
-    addBorder(1.0, 0.82, 0.15, 0.95, W - 2, 0, 2, H, 2)
-    addBorder(1.0, 0.82, 0.15, 0.35, W * 0.5 - 1, 11, 2, H - 22, 2)
+    -- Compact premium stat bar: only PLAYER / BOT labels.
+    addBorder(1.0, 0.84, 0.20, 0.14, -3, -3, W + 6, H + 6, 0)
+    addBorder(0.02, 0.02, 0.05, 0.86, 0, 0, W, H, 1)
+    -- Soft green / purple tint halves.
+    addBorder(0.15, 1.0, 0.40, 0.09, 1, 1, W * 0.5 - 1, H - 2, 2)
+    addBorder(0.72, 0.32, 1.0, 0.09, W * 0.5, 1, W * 0.5 - 1, H - 2, 2)
+    -- Gold top / bottom trim, green left edge, purple right edge.
+    addBorder(1.0, 0.84, 0.20, 0.95, 0, 0, W, 2, 3)
+    addBorder(1.0, 0.84, 0.20, 0.95, 0, H - 2, W, 2, 3)
+    addBorder(0.15, 1.0, 0.40, 0.95, 0, 0, 2, H, 3)
+    addBorder(0.72, 0.32, 1.0, 0.95, W - 2, 0, 2, H, 3)
+    -- Center divider.
+    addBorder(1.0, 0.84, 0.20, 0.45, W * 0.5 - 1, 4, 2, H - 8, 3)
 
-    local titleText = "◆ VIP ESP COUNTER ◆"
-    RedBoxOverlay._CachedTextTitle = titleText
-    addText(titleText, 10, 1.0, 0.84, 0.25, 1.0, W * 0.5, 9, 10)
-
-    local strP = string.format("● PLAYERS  %d", RedBoxOverlay.PlayerCount)
-    local strB = string.format("● BOTS  %d", RedBoxOverlay.BotCount)
+    local strP = string.format("PLAYER  %d", RedBoxOverlay.PlayerCount)
+    local strB = string.format("BOT  %d", RedBoxOverlay.BotCount)
     RedBoxOverlay._CachedTextPlayer = strP
     RedBoxOverlay._CachedTextBot = strB
 
-    RedBoxOverlay.TextBlockPlayer = addText(strP, RedBoxOverlay.FontSize, 0.10, 1.0, 0.35, 1.0, W * 0.25, H * 0.64, 11)
-    RedBoxOverlay.TextBlockBot = addText(strB, RedBoxOverlay.FontSize, 0.70, 0.35, 1.0, 1.0, W * 0.75, H * 0.64, 11)
+    RedBoxOverlay.TextBlockPlayer = addText(strP, RedBoxOverlay.FontSize, 0.20, 1.0, 0.45, 1.0, W * 0.25, H * 0.5, 11)
+    RedBoxOverlay.TextBlockBot = addText(strB, RedBoxOverlay.FontSize, 0.75, 0.38, 1.0, 1.0, W * 0.75, H * 0.5, 11)
 
     local MainSlot = nil
     pcall(function() MainSlot = ParentCanvas:AddChildToCanvas(Container) end)
@@ -3797,7 +3798,7 @@ function RedBoxOverlay.SetCounts(players, bots)
     
     if RedBoxOverlay.TextBlockPlayer and slua.isValid(RedBoxOverlay.TextBlockPlayer) then
         pcall(function()
-            local strP = string.format("● PLAYERS  %d", players)
+            local strP = string.format("PLAYER  %d", players)
             if RedBoxOverlay._CachedTextPlayer ~= strP then
                 RedBoxOverlay.TextBlockPlayer:SetText(strP)
                 RedBoxOverlay._CachedTextPlayer = strP
@@ -3806,7 +3807,7 @@ function RedBoxOverlay.SetCounts(players, bots)
     end
     if RedBoxOverlay.TextBlockBot and slua.isValid(RedBoxOverlay.TextBlockBot) then
         pcall(function()
-            local strB = string.format("● BOTS  %d", bots)
+            local strB = string.format("BOT  %d", bots)
             if RedBoxOverlay._CachedTextBot ~= strB then
                 RedBoxOverlay.TextBlockBot:SetText(strB)
                 RedBoxOverlay._CachedTextBot = strB
@@ -3908,7 +3909,7 @@ PlayerMapMarker.HPWidgetSwitcherType2Index = 0
 PlayerMapMarker.bForceSwitcherIndexEveryUpdate = true
 
 PlayerMapMarker.bUseSnapLines = true
-PlayerMapMarker.SnapLineThickness = 1.0 -- [SIZE 70%] Gốc 1.5
+PlayerMapMarker.SnapLineThickness = 3.0 -- 3x thicker (was 1.0)
 PlayerMapMarker.SnapLineOriginY = 50
 PlayerMapMarker.SnapLineOriginOffsetX = 0
 PlayerMapMarker.SnapLineHeadOffsetX = 0
@@ -3918,7 +3919,7 @@ PlayerMapMarker.SnapLineOpacity = 0.85
 
 -- ====== BẮT ĐẦU: CẤU HÌNH SKELETON (TỪ CODE MẪU) ======
 PlayerMapMarker.bUseSkeleton = true                      -- Tùy chọn bật Skeleton
-PlayerMapMarker.SkeletonThickness = 0.8                  -- [SIZE 70%] Gốc 1.2                  
+PlayerMapMarker.SkeletonThickness = 2.4                  -- 3x thicker (was 0.8)
 PlayerMapMarker.SkeletonColor = nil                      
 PlayerMapMarker.SkeletonOpacity = 0.8                    
 PlayerMapMarker.SkeletonMaxDistance = 100000             
