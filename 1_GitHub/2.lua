@@ -3662,13 +3662,13 @@ local RedBoxOverlay = {
     WidgetSlot = nil,
     TextBlockPlayer = nil, -- Đã tách chữ
     TextBlockBot = nil,    -- Đã tách chữ
-    Width = 260,           -- [ĐÃ LÀM TO HƠN] (Cũ 210 - Gốc 300)
-    Height = 28,           -- [ĐÃ LÀM TO HƠN] (Cũ 20 - Gốc 28)
+    Width = 300,
+    Height = 46,
     OffsetY = 10,
     PlayerCount = 0,
     BotCount = 0,
-    FontSize = 14,         -- [CHỮ TO HƠN] (Cũ 11 - Gốc 16)
-    TextScaleValue = 1.0,  -- [TĂNG ĐỘ NÉT] (Cũ 0.8 - Gốc 1.1)
+    FontSize = 15,
+    TextScaleValue = 1.0,
     NumLayers = 50,
     Red = 1.0,
     Green = 0.0,
@@ -3687,7 +3687,6 @@ function RedBoxOverlay.Create()
         if not PlayerMapMarker.InitESPCanvas() then return false end
         ParentCanvas = PlayerMapMarker.ESPCanvas
     end
-
     if not ParentCanvas or not slua.isValid(ParentCanvas) then return false end
 
     local Container = nil
@@ -3696,100 +3695,80 @@ function RedBoxOverlay.Create()
 
     local FLinearColor = import("LinearColor") or FLinearColor
     local FVector2D = import("Vector2D") or FVector2D
-    local color = FLinearColor(RedBoxOverlay.Red, RedBoxOverlay.Green, RedBoxOverlay.Blue, RedBoxOverlay.LayerAlpha)
+    local FSlateColor = import("SlateColor") or import("/Script/SlateCore.SlateColor")
 
-    local numLayers = RedBoxOverlay.NumLayers
-    local totalWidth = RedBoxOverlay.Width
+    local W, H = RedBoxOverlay.Width, RedBoxOverlay.Height
 
-    for i = 1, numLayers do
-        local progress = (i / numLayers) ^ 1.15
-        local layerWidth = progress * totalWidth
-        local layerX = (totalWidth - layerWidth) / 2.0
-
+    -- Premium layered panel builder: dark glass + gold trim.
+    local function addBorder(r, g, b, a, x, y, w, h, z)
         local border = nil
         pcall(function() border = CGame:NewObjectFromPath("/Script/UMG.Border", Container) end)
-
-        if border and slua.isValid(border) then
-            pcall(function()
-                border:SetBrushColor(color)
-                border:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
-            end)
-
+        if not border or not slua.isValid(border) then return nil end
+        pcall(function()
+            border:SetBrushColor(FLinearColor(r, g, b, a))
+            border:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
+        end)
+        pcall(function()
             local slot = Container:AddChildToCanvas(border)
             if slot then
-                slot:SetPosition(FVector2D(layerX, 0))
-                slot:SetSize(FVector2D(layerWidth, RedBoxOverlay.Height))
+                slot:SetAutoSize(false)
+                slot:SetPosition(FVector2D(x, y))
+                slot:SetSize(FVector2D(w, h))
+                slot:SetZOrder(z or 0)
             end
-        end
-    end
-
-    local FSlateColor = import("SlateColor") or import("/Script/SlateCore.SlateColor")
-    
-    -- Chữ Player (Màu Đỏ)
-    local txtPlayer = nil
-    pcall(function() txtPlayer = CGame:NewObjectFromPath("/Script/UMG.TextBlock", Container) end)
-    if txtPlayer and slua.isValid(txtPlayer) then
-        pcall(function()
-            local strText = string.format("Player: %d", RedBoxOverlay.PlayerCount)
-            txtPlayer:SetText(strText)
-            RedBoxOverlay._CachedTextPlayer = strText
-
-            local whiteLinear = FLinearColor(1.0, 1.0, 1.0, 1.0) -- TRẮNG
-            if FSlateColor then txtPlayer:SetColorAndOpacity(FSlateColor(whiteLinear)) else txtPlayer:SetColorAndOpacity(whiteLinear) end
-
-            if txtPlayer.Font then
-                local font = txtPlayer.Font
-                font.Size = RedBoxOverlay.FontSize
-                txtPlayer.Font = font
-            end
-            txtPlayer:SetRenderScale(FVector2D(RedBoxOverlay.TextScaleValue, RedBoxOverlay.TextScaleValue))
-            txtPlayer:SetRenderTransformPivot(FVector2D(0.5, 0.5))
-            txtPlayer:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
         end)
-        local txtSlot1 = Container:AddChildToCanvas(txtPlayer)
-        if txtSlot1 then
-            pcall(function()
-                txtSlot1:SetAutoSize(true)
-                txtSlot1:SetAlignment(FVector2D(0.5, 0.5))
-                txtSlot1:SetPosition(FVector2D(totalWidth * 0.35, RedBoxOverlay.Height * 0.5))
-                txtSlot1:SetZOrder(1000)
-            end)
-        end
-        RedBoxOverlay.TextBlockPlayer = txtPlayer
+        return border
     end
 
-    -- Chữ Bot (Màu Xanh Lá Cây)
-    local txtBot = nil
-    pcall(function() txtBot = CGame:NewObjectFromPath("/Script/UMG.TextBlock", Container) end)
-    if txtBot and slua.isValid(txtBot) then
+    local function addText(txt, size, r, g, b, a, x, y, z)
+        local tb = nil
+        pcall(function() tb = CGame:NewObjectFromPath("/Script/UMG.TextBlock", Container) end)
+        if not tb or not slua.isValid(tb) then return nil end
         pcall(function()
-            local strText = string.format("Bot: %d", RedBoxOverlay.BotCount)
-            txtBot:SetText(strText)
-            RedBoxOverlay._CachedTextBot = strText
-
-            local whiteLinear = FLinearColor(1.0, 1.0, 1.0, 1.0) -- TRẮNG
-            if FSlateColor then txtBot:SetColorAndOpacity(FSlateColor(whiteLinear)) else txtBot:SetColorAndOpacity(whiteLinear) end
-
-            if txtBot.Font then
-                local font = txtBot.Font
-                font.Size = RedBoxOverlay.FontSize
-                txtBot.Font = font
+            tb:SetText(txt)
+            local c = FLinearColor(r, g, b, a)
+            if FSlateColor then tb:SetColorAndOpacity(FSlateColor(c)) else tb:SetColorAndOpacity(c) end
+            if tb.Font then
+                local font = tb.Font
+                font.Size = size
+                tb.Font = font
             end
-            txtBot:SetRenderScale(FVector2D(RedBoxOverlay.TextScaleValue, RedBoxOverlay.TextScaleValue))
-            txtBot:SetRenderTransformPivot(FVector2D(0.5, 0.5))
-            txtBot:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
+            tb:SetRenderScale(FVector2D(RedBoxOverlay.TextScaleValue, RedBoxOverlay.TextScaleValue))
+            tb:SetRenderTransformPivot(FVector2D(0.5, 0.5))
+            tb:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
         end)
-        local txtSlot2 = Container:AddChildToCanvas(txtBot)
-        if txtSlot2 then
-            pcall(function()
-                txtSlot2:SetAutoSize(true)
-                txtSlot2:SetAlignment(FVector2D(0.5, 0.5))
-                txtSlot2:SetPosition(FVector2D(totalWidth * 0.65, RedBoxOverlay.Height * 0.5))
-                txtSlot2:SetZOrder(1000)
-            end)
-        end
-        RedBoxOverlay.TextBlockBot = txtBot
+        pcall(function()
+            local slot = Container:AddChildToCanvas(tb)
+            if slot then
+                slot:SetAutoSize(true)
+                slot:SetAlignment(FVector2D(0.5, 0.5))
+                slot:SetPosition(FVector2D(x, y))
+                slot:SetZOrder(z or 10)
+            end
+        end)
+        return tb
     end
+
+    -- Outer gold glow, dark panel, gold frame and center divider.
+    addBorder(1.0, 0.82, 0.15, 0.18, -3, -3, W + 6, H + 6, 0)
+    addBorder(0.03, 0.03, 0.06, 0.90, 0, 0, W, H, 1)
+    addBorder(1.0, 0.82, 0.15, 0.95, 0, 0, W, 2, 2)
+    addBorder(1.0, 0.82, 0.15, 0.95, 0, H - 2, W, 2, 2)
+    addBorder(1.0, 0.82, 0.15, 0.95, 0, 0, 2, H, 2)
+    addBorder(1.0, 0.82, 0.15, 0.95, W - 2, 0, 2, H, 2)
+    addBorder(1.0, 0.82, 0.15, 0.35, W * 0.5 - 1, 11, 2, H - 22, 2)
+
+    local titleText = "◆ VIP ESP COUNTER ◆"
+    RedBoxOverlay._CachedTextTitle = titleText
+    addText(titleText, 10, 1.0, 0.84, 0.25, 1.0, W * 0.5, 9, 10)
+
+    local strP = string.format("● PLAYERS  %d", RedBoxOverlay.PlayerCount)
+    local strB = string.format("● BOTS  %d", RedBoxOverlay.BotCount)
+    RedBoxOverlay._CachedTextPlayer = strP
+    RedBoxOverlay._CachedTextBot = strB
+
+    RedBoxOverlay.TextBlockPlayer = addText(strP, RedBoxOverlay.FontSize, 0.10, 1.0, 0.35, 1.0, W * 0.25, H * 0.64, 11)
+    RedBoxOverlay.TextBlockBot = addText(strB, RedBoxOverlay.FontSize, 0.70, 0.35, 1.0, 1.0, W * 0.75, H * 0.64, 11)
 
     local MainSlot = nil
     pcall(function() MainSlot = ParentCanvas:AddChildToCanvas(Container) end)
@@ -3810,13 +3789,15 @@ function RedBoxOverlay.Create()
 end
 
 function RedBoxOverlay.SetCounts(players, bots)
+    players = players or 0
+    bots = bots or 0
     if RedBoxOverlay.PlayerCount == players and RedBoxOverlay.BotCount == bots then return end
-    RedBoxOverlay.PlayerCount = players or 0
-    RedBoxOverlay.BotCount = bots or 0
+    RedBoxOverlay.PlayerCount = players
+    RedBoxOverlay.BotCount = bots
     
     if RedBoxOverlay.TextBlockPlayer and slua.isValid(RedBoxOverlay.TextBlockPlayer) then
         pcall(function()
-            local strP = string.format("Player: %d", RedBoxOverlay.PlayerCount)
+            local strP = string.format("● PLAYERS  %d", players)
             if RedBoxOverlay._CachedTextPlayer ~= strP then
                 RedBoxOverlay.TextBlockPlayer:SetText(strP)
                 RedBoxOverlay._CachedTextPlayer = strP
@@ -3825,7 +3806,7 @@ function RedBoxOverlay.SetCounts(players, bots)
     end
     if RedBoxOverlay.TextBlockBot and slua.isValid(RedBoxOverlay.TextBlockBot) then
         pcall(function()
-            local strB = string.format("Bot: %d", RedBoxOverlay.BotCount)
+            local strB = string.format("● BOTS  %d", bots)
             if RedBoxOverlay._CachedTextBot ~= strB then
                 RedBoxOverlay.TextBlockBot:SetText(strB)
                 RedBoxOverlay._CachedTextBot = strB
@@ -3873,47 +3854,6 @@ function RedBoxOverlay.Stop()
     RedBoxOverlay.WidgetSlot = nil
     RedBoxOverlay.TextBlockPlayer = nil
     RedBoxOverlay.TextBlockBot = nil
-    RedBoxOverlay._CachedPosVec = nil
-end
-
-function RedBoxOverlay.UpdatePosition()
-    local Slot = RedBoxOverlay.WidgetSlot
-    if not Slot or not slua.isValid(Slot) then return end
-    local PC = PlayerMapMarker.GetMyPlayerController()
-    if not slua.isValid(PC) then return end
-
-    local fromX, fromY = PlayerMapMarker.GetSnapLineStartPos(PC)
-    local FVector2D = import("Vector2D") or FVector2D
-    pcall(function()
-        if not RedBoxOverlay._CachedPosVec then
-            RedBoxOverlay._CachedPosVec = FVector2D(fromX, fromY)
-        else
-            RedBoxOverlay._CachedPosVec.X = fromX
-            RedBoxOverlay._CachedPosVec.Y = fromY
-        end
-        Slot:SetPosition(RedBoxOverlay._CachedPosVec)
-    end)
-end
-
-function RedBoxOverlay.Start()
-    if RedBoxOverlay.bActive and RedBoxOverlay.MainContainer and slua.isValid(RedBoxOverlay.MainContainer) then return end
-    if RedBoxOverlay.Create() then
-        RedBoxOverlay.bActive = true
-        pcall(function() RedBoxOverlay.MainContainer:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible) end)
-    end
-end
-
-function RedBoxOverlay.Stop()
-    RedBoxOverlay.bActive = false
-    if RedBoxOverlay.MainContainer and slua.isValid(RedBoxOverlay.MainContainer) then
-        pcall(function()
-            RedBoxOverlay.MainContainer:RemoveFromParent()
-            RedBoxOverlay.MainContainer:ConditionalBeginDestroy()
-        end)
-    end
-    RedBoxOverlay.MainContainer = nil
-    RedBoxOverlay.WidgetSlot = nil
-    RedBoxOverlay.TextBlock = nil
     RedBoxOverlay._CachedPosVec = nil
 end
 
@@ -3973,8 +3913,8 @@ PlayerMapMarker.SnapLineOriginY = 50
 PlayerMapMarker.SnapLineOriginOffsetX = 0
 PlayerMapMarker.SnapLineHeadOffsetX = 0
 PlayerMapMarker.SnapLineHeadOffsetY = -14 -- [SIZE 70%] Gốc -20
-PlayerMapMarker.SnapLineColor = FLinearColor and FLinearColor(1.0, 1.0, 1.0, 1.0) or {R=255, G=255, B=255, A=255} -- TRẮNG
-PlayerMapMarker.SnapLineOpacity = 0.7
+PlayerMapMarker.SnapLineColor = FLinearColor and FLinearColor(0.10, 1.0, 0.35, 0.85) or {R=26, G=255, B=90, A=217}
+PlayerMapMarker.SnapLineOpacity = 0.85
 
 -- ====== BẮT ĐẦU: CẤU HÌNH SKELETON (TỪ CODE MẪU) ======
 PlayerMapMarker.bUseSkeleton = true                      -- Tùy chọn bật Skeleton
@@ -5585,7 +5525,7 @@ function PlayerMapMarker.CreateSnapLine()
     pcall(function() Border = CGame:NewObjectFromPath("/Script/UMG.Border", PlayerMapMarker.ESPCanvas) end)
     if not Border or not slua.isValid(Border) then return nil end
 
-    local color = PlayerMapMarker.SnapLineColor or (FLinearColor and FLinearColor(1.0, 1.0, 1.0, PlayerMapMarker.SnapLineOpacity or 0.9) or {R=1,G=1,B=1,A=PlayerMapMarker.SnapLineOpacity or 0.9})
+    local color = PlayerMapMarker.SnapLineColor or (FLinearColor and FLinearColor(0.10, 1.0, 0.35, PlayerMapMarker.SnapLineOpacity or 0.85) or {R=26,G=255,B=90,A=217})
     pcall(function() Border:SetBrushColor(color) end)
     pcall(function() Border:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible) end)
     pcall(function() Border.RenderTransformPivot = FVector2D and FVector2D(0.0, 0.5) or {X=0,Y=0.5} end)
@@ -5642,7 +5582,7 @@ function PlayerMapMarker.GetSnapLineStartPos(PC)
     return fromX, fromY
 end
 
-function PlayerMapMarker.UpdateSnapLine(KeyStr, CanvasPos, bOnScreen, fromX, fromY)
+function PlayerMapMarker.UpdateSnapLine(KeyStr, CanvasPos, bOnScreen, fromX, fromY, bIsAI, bVisible)
     if not PlayerMapMarker.bUseSnapLines then return end
     if not PlayerMapMarker.ESPCanvas or not Game:IsValid(PlayerMapMarker.ESPCanvas) then return end
 
@@ -5667,6 +5607,25 @@ function PlayerMapMarker.UpdateSnapLine(KeyStr, CanvasPos, bOnScreen, fromX, fro
     local Slot = LineData.Slot
 
     pcall(function() Widget:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible) end)
+
+    -- Premium target-based color:
+    --   player visible = green | bot visible = purple
+    --   player behind wall = red | bot behind wall = yellow
+    local colorKey = (bIsAI and "B" or "P") .. (bVisible and "V" or "W")
+    if LineData._ColorKey ~= colorKey then
+        local r, g, b = 0.10, 1.0, 0.35
+        if bIsAI then
+            if bVisible then r, g, b = 0.62, 0.20, 1.0
+            else r, g, b = 1.0, 0.86, 0.05 end
+        else
+            if bVisible then r, g, b = 0.10, 1.0, 0.35
+            else r, g, b = 1.0, 0.10, 0.10 end
+        end
+        local alpha = PlayerMapMarker.SnapLineOpacity or 0.85
+        local lineColor = FLinearColor and FLinearColor(r, g, b, alpha) or {R=r*255, G=g*255, B=b*255, A=alpha*255}
+        pcall(function() Widget:SetBrushColor(lineColor) end)
+        LineData._ColorKey = colorKey
+    end
     
     if not LineData._PivotSet then
         pcall(function() Widget.RenderTransformPivot = FVector2D and FVector2D(0.0, 0.5) or {X=0,Y=0.5} end)
@@ -5915,10 +5874,16 @@ function PlayerMapMarker.UpdateSkeletonLines(KeyStr, Character, PC, bVisible, Te
     local lineColor = nil
     if PlayerMapMarker.bUseVisibilityColor then
         local bTargetVisible = PlayerMapMarker.IsPlayerVisible(PC, Character)
-        if bTargetVisible then lineColor = FLinearColor(1.0, 1.0, 1.0, 0.9)
-        else lineColor = FLinearColor(1.0, 1.0, 1.0, 0.9) end
+        local bTargetIsAI = PlayerMapMarker.IsAI(Character)
+        if bTargetIsAI then
+            if bTargetVisible then lineColor = FLinearColor(0.62, 0.20, 1.0, 0.85)
+            else lineColor = FLinearColor(1.0, 0.86, 0.05, 0.85) end
+        else
+            if bTargetVisible then lineColor = FLinearColor(0.10, 1.0, 0.35, 0.85)
+            else lineColor = FLinearColor(1.0, 0.10, 0.10, 0.85) end
+        end
     else
-        lineColor = FLinearColor(1.0, 1.0, 1.0, PlayerMapMarker.SkeletonOpacity or 0.9)
+        lineColor = FLinearColor(0.10, 1.0, 0.35, PlayerMapMarker.SkeletonOpacity or 0.85)
     end
 
     local cache = PlayerMapMarker._StaticBoneLocCache
@@ -6175,7 +6140,7 @@ function PlayerMapMarker.UpdateESP(AllPlayers, MyLoc)
                             PlayerMapMarker.AddWeaponIconToESP(Widget, Character)
                             
                             if PlayerMapMarker.bUseSnapLines then
-                                PlayerMapMarker.UpdateSnapLine(KeyStr, CanvasPos, bOnScreen, fromX, fromY)
+                                PlayerMapMarker.UpdateSnapLine(KeyStr, CanvasPos, bOnScreen, fromX, fromY, bIsAI, PlayerMapMarker.IsPlayerVisible(PC, Character))
                             else
                                 PlayerMapMarker.RemoveSnapLine(KeyStr)
                             end
@@ -6218,7 +6183,7 @@ function PlayerMapMarker.UpdateESP(AllPlayers, MyLoc)
                         PlayerMapMarker.AddWeaponIconToESP(ESPData.Widget, Character)
                         
                         if PlayerMapMarker.bUseSnapLines then
-                            PlayerMapMarker.UpdateSnapLine(KeyStr, CanvasPos, bOnScreen, fromX, fromY)
+                            PlayerMapMarker.UpdateSnapLine(KeyStr, CanvasPos, bOnScreen, fromX, fromY, bIsAI, PlayerMapMarker.IsPlayerVisible(PC, Character))
                         else
                             PlayerMapMarker.RemoveSnapLine(KeyStr)
                         end
@@ -6291,7 +6256,10 @@ function PlayerMapMarker.UpdateESPLight()
                 if Loc then
                     local bOnScreen, CanvasPos = PlayerMapMarker.ProjectWorldToCanvasLocal(PC, Loc)
                     PlayerMapMarker.UpdateESPPositionWithPC(Widget, Loc, PC, CanvasPos)
-                    if PlayerMapMarker.bUseSnapLines then PlayerMapMarker.UpdateSnapLine(KeyStr, CanvasPos, bOnScreen, fromX, fromY)
+                    if PlayerMapMarker.bUseSnapLines then
+                        local bIsAI = PlayerMapMarker.IsAI(Character)
+                        local bVisible = PlayerMapMarker.IsPlayerVisible(PC, Character)
+                        PlayerMapMarker.UpdateSnapLine(KeyStr, CanvasPos, bOnScreen, fromX, fromY, bIsAI, bVisible)
                     else PlayerMapMarker.RemoveSnapLine(KeyStr) end
 
                     if PlayerMapMarker.bUseSkeleton then
