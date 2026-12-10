@@ -2137,6 +2137,8 @@ _G.LexusConfig = _G.LexusConfig or {
     Esp7_SoLuong = true, Esp7_VuKhi = true, Esp7_TuThe = true,
     Esp9_Count = true, Esp9_Name = true, Esp9_HP = true, Esp9_Team = true,
     Esp9_Weapon = true, Esp9_Distance = true, Esp9_Line = true, Esp9_Skeleton = false,
+    Esp9_LineColPlayerFront = 1, Esp9_LineColPlayerWall = 2,
+    Esp9_LineColBotFront = 4, Esp9_LineColBotWall = 3,
     EspAntenna = false, EspOutline = false, OutlineThickness = 10,
     Esp3ShowName = true, Esp3ShowHP = true,
     ColorBodyNew = false,
@@ -3776,39 +3778,100 @@ function RedBoxOverlay.Create()
     gold(W - 2, 0, 2, H, 3)
     addBorder(1.0, 0.85, 0.22, 0.35, W * 0.5 - 1, 5, 2, H - 10, 3)
 
-    -- 3D PLAYER icon (beveled pixel person).
-    local px, py = 26, 9
-    addBorder(0, 0, 0, 0.55, px + 9, py + 2, 11, 11, 4)
-    addBorder(0, 0, 0, 0.55, px + 5, py + 14, 15, 10, 4)
-    addBorder(0, 0, 0, 0.55, px + 6, py + 24, 5, 7, 4)
-    addBorder(0, 0, 0, 0.55, px + 15, py + 24, 5, 7, 4)
-    gold(px + 8, py + 1, 11, 11, 5, GOLD_DARK)
-    gold(px + 4, py + 13, 15, 10, 5, GOLD_DARK)
-    gold(px + 5, py + 23, 5, 7, 5, GOLD_DARK)
-    gold(px + 14, py + 23, 5, 7, 5, GOLD_DARK)
-    gold(px + 7, py, 11, 11, 6)
-    gold(px + 8, py + 1, 5, 5, 7, GOLD_LITE)
-    gold(px + 3, py + 12, 15, 10, 6)
-    gold(px + 4, py + 13, 5, 3, 7, GOLD_LITE)
-    gold(px + 4, py + 22, 5, 7, 6)
-    gold(px + 13, py + 22, 5, 7, 6)
+    -- ===== Counter icons =====
+    -- Optional real texture icons: set a UE asset path in PlayerIconAsset/BotIconAsset.
+    local function addIconImage(x, y, w, h, z)
+        local img = nil
+        pcall(function() img = CGame:NewObjectFromPath("/Script/UMG.Image", Container) end)
+        if not img or not slua.isValid(img) then return nil end
+        pcall(function()
+            local slot = Container:AddChildToCanvas(img)
+            if slot then
+                slot:SetAutoSize(false)
+                slot:SetPosition(FVector2D(x, y))
+                slot:SetSize(FVector2D(w, h))
+                slot:SetZOrder(z or 8)
+            end
+        end)
+        pcall(function() img:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible) end)
+        return img
+    end
 
-    -- 3D BOT icon (beveled robot head + body).
-    local bx, by = 176, 11
-    addBorder(0, 0, 0, 0.55, bx + 3, by + 8, 18, 14, 4)
-    addBorder(0, 0, 0, 0.55, bx + 1, by + 23, 20, 7, 4)
-    gold(bx + 10, by - 3, 4, 4, 5, GOLD_DARK)
-    gold(bx + 10, by - 2, 4, 4, 6)
-    gold(bx + 11, by + 2, 2, 7, 6)
-    gold(bx + 2, by + 7, 18, 14, 5, GOLD_DARK)
-    gold(bx + 1, by + 6, 18, 14, 6)
-    gold(bx + 2, by + 7, 16, 3, 7, GOLD_LITE)
-    addBorder(0.02, 0.02, 0.05, 1.0, bx + 5, by + 11, 3, 3, 7)
-    addBorder(0.02, 0.02, 0.05, 1.0, bx + 12, by + 11, 3, 3, 7)
-    addBorder(0.02, 0.02, 0.05, 1.0, bx + 6, by + 16, 8, 2, 7)
-    gold(bx + 0, by + 22, 20, 7, 5, GOLD_DARK)
-    gold(bx - 1, by + 21, 20, 7, 6)
-    gold(bx + 0, by + 22, 6, 2, 7, GOLD_LITE)
+    local function tryIconAsset(path, x, y, w, h)
+        if not path or path == "" then return false end
+        local img = addIconImage(x, y, w, h, 8)
+        if not img then return false end
+        local ok = false
+        pcall(function()
+            if img.SetBrushResourceFromPathSync then img:SetBrushResourceFromPathSync(path, true) ok = true end
+        end)
+        if not ok then
+            pcall(function()
+                local util = require("client.slua_ui_framework.util")
+                local r = util.SetTexture(img, path, { sync = true, bMatchSize = false, bIsInCombatState = true })
+                if r ~= nil then ok = true end
+            end)
+        end
+        if not ok then
+            pcall(function()
+                local tex = import(path)
+                if tex and slua.isValid(tex) and img.SetBrushFromTexture then img:SetBrushFromTexture(tex, true) ok = true end
+            end)
+        end
+        if not ok then
+            pcall(function() img:RemoveFromParent(); img:ConditionalBeginDestroy() end)
+        end
+        return ok
+    end
+
+    local customPlayerIcon = tryIconAsset(RedBoxOverlay.PlayerIconAsset, 22, 6, 24, 30)
+
+    if not customPlayerIcon then
+        -- PLAYER icon (clean gold "bust" pictogram)
+        addBorder(0, 0, 0, 0.55, 30, 8, 10, 10, 5)
+        gold(29, 7, 10, 10, 6)
+        gold(30, 8, 4, 4, 7, GOLD_LITE)
+        addBorder(0, 0, 0, 0.55, 33, 18, 4, 3, 5)
+        gold(32, 17, 4, 3, 6)
+        -- arms (behind chest)
+        addBorder(0, 0, 0, 0.55, 25, 21, 3, 8, 5)
+        gold(24, 20, 3, 8, 6)
+        addBorder(0, 0, 0, 0.55, 40, 21, 3, 8, 5)
+        gold(39, 20, 3, 8, 6)
+        -- shoulders / chest
+        addBorder(0, 0, 0, 0.55, 27, 21, 16, 5, 5)
+        gold(26, 20, 16, 5, 6)
+        gold(27, 21, 5, 2, 7, GOLD_LITE)
+        addBorder(0, 0, 0, 0.55, 28, 26, 14, 4, 5)
+        gold(27, 25, 14, 4, 6)
+        -- legs
+        addBorder(0, 0, 0, 0.55, 30, 30, 5, 6, 5)
+        gold(29, 29, 5, 6, 6)
+        addBorder(0, 0, 0, 0.55, 35, 30, 5, 6, 5)
+        gold(34, 29, 5, 6, 6)
+    end
+
+    local customBotIcon = tryIconAsset(RedBoxOverlay.BotIconAsset, 174, 4, 24, 32)
+
+    if not customBotIcon then
+        -- BOT icon (clean gold robot head + body)
+        addBorder(0, 0, 0, 0.55, 185, 7, 4, 4, 5)
+        gold(184, 6, 4, 4, 6)
+        gold(185, 7, 2, 2, 7, GOLD_LITE)
+        addBorder(0, 0, 0, 0.55, 186, 11, 2, 3, 5)
+        gold(185, 10, 2, 3, 6)
+        addBorder(0, 0, 0, 0.55, 177, 14, 20, 13, 5)
+        gold(176, 13, 20, 13, 6)
+        gold(177, 14, 12, 3, 7, GOLD_LITE)
+        addBorder(0.02, 0.02, 0.05, 1.0, 180, 18, 4, 4, 8)
+        addBorder(0.02, 0.02, 0.05, 1.0, 188, 18, 4, 4, 8)
+        gold(181, 19, 1, 1, 9, GOLD_LITE)
+        gold(189, 19, 1, 1, 9, GOLD_LITE)
+        addBorder(0.02, 0.02, 0.05, 1.0, 181, 24, 10, 2, 8)
+        addBorder(0, 0, 0, 0.55, 178, 29, 18, 7, 5)
+        gold(177, 28, 18, 7, 6)
+        gold(178, 29, 6, 2, 7, GOLD_LITE)
+    end
 
     local strP = string.format("PLAYER  %d", RedBoxOverlay.PlayerCount)
     local strB = string.format("BOT  %d", RedBoxOverlay.BotCount)
@@ -3963,6 +4026,29 @@ PlayerMapMarker.SnapLineHeadOffsetX = 0
 PlayerMapMarker.SnapLineHeadOffsetY = -14 -- [SIZE 70%] Gốc -20
 PlayerMapMarker.SnapLineColor = FLinearColor and FLinearColor(0.10, 1.0, 0.35, 0.85) or {R=26, G=255, B=90, A=217}
 PlayerMapMarker.SnapLineOpacity = 0.85
+
+-- ===== 5 popular snap-line colors (user selectable) =====
+-- 1 Green | 2 Red | 3 Yellow | 4 Purple | 5 Cyan
+PlayerMapMarker.SnapPalette = {
+    {0.10, 1.00, 0.35}, -- 1 Green
+    {1.00, 0.10, 0.10}, -- 2 Red
+    {1.00, 0.86, 0.05}, -- 3 Yellow
+    {0.62, 0.20, 1.00}, -- 4 Purple
+    {0.10, 0.85, 1.00}, -- 5 Cyan
+}
+function PlayerMapMarker.GetSnapColor(isBot, isVisible)
+    local cfg = _G.LexusConfig or {}
+    local idx
+    if isBot then
+        idx = isVisible and (cfg.Esp9_LineColBotFront or 4) or (cfg.Esp9_LineColBotWall or 3)
+    else
+        idx = isVisible and (cfg.Esp9_LineColPlayerFront or 1) or (cfg.Esp9_LineColPlayerWall or 2)
+    end
+    idx = math.floor(tonumber(idx) or 1)
+    local pal = PlayerMapMarker.SnapPalette
+    if idx < 1 then idx = 1 elseif idx > #pal then idx = #pal end
+    return pal[idx], idx
+end
 
 -- ====== BẮT ĐẦU: CẤU HÌNH SKELETON (TỪ CODE MẪU) ======
 PlayerMapMarker.bUseSkeleton = false                     -- Skeleton disabled (heavy lag)
@@ -5724,19 +5810,12 @@ function PlayerMapMarker.UpdateSnapLine(KeyStr, CanvasPos, bOnScreen, fromX, fro
 
     pcall(function() Widget:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible) end)
 
-    -- Premium target-based color:
-    --   player visible = green | bot visible = purple
-    --   player behind wall = red | bot behind wall = yellow
-    local colorKey = (bIsAI and "B" or "P") .. (bVisible and "V" or "W")
+    -- User-selectable target colors (5 popular colors each).
+    --   Player front / wall and Bot front / wall are configured in ESP menu.
+    local col, colIdx = PlayerMapMarker.GetSnapColor(bIsAI, bVisible)
+    local colorKey = (bIsAI and "B" or "P") .. (bVisible and "V" or "W") .. tostring(colIdx)
     if LineData._ColorKey ~= colorKey then
-        local r, g, b = 0.10, 1.0, 0.35
-        if bIsAI then
-            if bVisible then r, g, b = 0.62, 0.20, 1.0
-            else r, g, b = 1.0, 0.86, 0.05 end
-        else
-            if bVisible then r, g, b = 0.10, 1.0, 0.35
-            else r, g, b = 1.0, 0.10, 0.10 end
-        end
+        local r, g, b = col[1], col[2], col[3]
         local alpha = PlayerMapMarker.SnapLineOpacity or 0.85
         local lineColor = FLinearColor and FLinearColor(r, g, b, alpha) or {R=r*255, G=g*255, B=b*255, A=alpha*255}
         pcall(function() Widget:SetBrushColor(lineColor) end)
@@ -7873,6 +7952,10 @@ local function MainLoop()
             { Key = "ModMenu_ESP9_HP", UI = AliasMap.Switcher, Text = T("   Show Health Bar"), ExpandHandle = "ModMenu_ESP9_Ex", GetFunc = function() return _G.LexusConfig.Esp9_HP end, SetFunc = function(c,v) _G.LexusConfig.Esp9_HP = v return true end },
             { Key = "ModMenu_ESP9_Team", UI = AliasMap.Switcher, Text = T("   Show Team Color Box"), ExpandHandle = "ModMenu_ESP9_Ex", GetFunc = function() return _G.LexusConfig.Esp9_Team end, SetFunc = function(c,v) _G.LexusConfig.Esp9_Team = v return true end },
             { Key = "ModMenu_ESP9_Line", UI = AliasMap.Switcher, Text = T("   Show Snapline"), ExpandHandle = "ModMenu_ESP9_Ex", GetFunc = function() return _G.LexusConfig.Esp9_Line end, SetFunc = function(c,v) _G.LexusConfig.Esp9_Line = v return true end },
+            { Key = "ModMenu_ESP9_LCPF", UI = AliasMap.Slider, Text = T("   Player Line Front  [1G 2R 3Y 4P 5C]"), ExpandHandle = "ModMenu_ESP9_Ex", MinValue = 1, MaxValue = 5, min = 1, max = 5, Min = 1, Max = 5, GetFunc = function() return _G.LexusConfig.Esp9_LineColPlayerFront or 1 end, SetFunc = function(c,v) local i = math.floor(v+0.5); if i < 1 then i = 1 elseif i > 5 then i = 5 end; _G.LexusConfig.Esp9_LineColPlayerFront = i return true end },
+            { Key = "ModMenu_ESP9_LCPW", UI = AliasMap.Slider, Text = T("   Player Line Behind Wall  [1G 2R 3Y 4P 5C]"), ExpandHandle = "ModMenu_ESP9_Ex", MinValue = 1, MaxValue = 5, min = 1, max = 5, Min = 1, Max = 5, GetFunc = function() return _G.LexusConfig.Esp9_LineColPlayerWall or 2 end, SetFunc = function(c,v) local i = math.floor(v+0.5); if i < 1 then i = 1 elseif i > 5 then i = 5 end; _G.LexusConfig.Esp9_LineColPlayerWall = i return true end },
+            { Key = "ModMenu_ESP9_LCBF", UI = AliasMap.Slider, Text = T("   Bot Line Front  [1G 2R 3Y 4P 5C]"), ExpandHandle = "ModMenu_ESP9_Ex", MinValue = 1, MaxValue = 5, min = 1, max = 5, Min = 1, Max = 5, GetFunc = function() return _G.LexusConfig.Esp9_LineColBotFront or 4 end, SetFunc = function(c,v) local i = math.floor(v+0.5); if i < 1 then i = 1 elseif i > 5 then i = 5 end; _G.LexusConfig.Esp9_LineColBotFront = i return true end },
+            { Key = "ModMenu_ESP9_LCBW", UI = AliasMap.Slider, Text = T("   Bot Line Behind Wall  [1G 2R 3Y 4P 5C]"), ExpandHandle = "ModMenu_ESP9_Ex", MinValue = 1, MaxValue = 5, min = 1, max = 5, Min = 1, Max = 5, GetFunc = function() return _G.LexusConfig.Esp9_LineColBotWall or 3 end, SetFunc = function(c,v) local i = math.floor(v+0.5); if i < 1 then i = 1 elseif i > 5 then i = 5 end; _G.LexusConfig.Esp9_LineColBotWall = i return true end },
             { Key = "ModMenu_ESP7_Ex", UI = AliasMap.TitleSwitcher, Text = T("ESP (Enemy Info)"), ExpandIndex = 0, GetFunc = function() return _G.LexusConfig.EspLoai7 end, SetFunc = function(c,v) _G.LexusConfig.EspLoai7 = v return true end },
             { Key = "ModMenu_ESP7_SoLuong", UI = AliasMap.Switcher, Text = T("   Enemy Range"), ExpandHandle = "ModMenu_ESP7_Ex", GetFunc = function() return _G.LexusConfig.Esp7_SoLuong end, SetFunc = function(c,v) _G.LexusConfig.Esp7_SoLuong = v return true end },
             { Key = "ModMenu_ESP5", UI = AliasMap.Switcher, Text = T("ESP BOX"), GetFunc = function() return _G.LexusConfig.EspLoai5 end, SetFunc = function(c,v) _G.LexusConfig.EspLoai5 = v return true end },
