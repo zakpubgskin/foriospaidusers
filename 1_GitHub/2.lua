@@ -1351,8 +1351,8 @@ end)()
                 rail(174,152,W-200,1,edge,6,16)
                 rect(169,123,2,24,color(220,158,46),6)
                 d.Input=make("EditableTextBox",d.Container)
-                -- Never prefill the stored key: the field always starts empty.
-                d.Input:SetText("")
+                -- Restore the saved key so returning users never paste again.
+                if type(key)=="string" and key~="" then d.Input:SetText(key) else d.Input:SetText("") end
                 -- Input-specific native style; TextBlock-only methods stay unused.
                 -- Black capsule with a blank password mask: no key, no dots.
                 local fg=color(255,255,255,1);local bg=color(0,0,0,1)
@@ -1518,6 +1518,47 @@ end)()
             for _,path in ipairs(paths) do add(path) end
             return list
         end
+        -- Plaintext key backup. The verified record above is preferred, but if
+        -- the device cache cannot be read/written on some builds the key would
+        -- be lost and the user had to paste it again. This one small file is a
+        -- guaranteed recovery path: save it on every attempt, read it on boot.
+        local function plainKeyPaths()
+            local list,seen={},{}
+            local function add(path)
+                if type(path)=="string" and not seen[path] then seen[path]=true;list[#list+1]=path end
+            end
+            for _,path in ipairs(paths) do
+                local prefix=type(path)=="string" and path:match("^(.*[/\\])[^/\\]+$")
+                if prefix then add(prefix.."VIP_SERVER_KEY_V1.txt") end
+            end
+            add("VIP_SERVER_KEY_V1.txt")
+            return list
+        end
+        L.LoadPlainKey=function()
+            if not (io and type(io.open)=="function") then return "" end
+            for _,path in ipairs(plainKeyPaths()) do
+                local ok,file=pcall(io.open,path,"r")
+                if ok and file then
+                    local good,data=pcall(function() return file:read(1024) end)
+                    pcall(function() file:close() end)
+                    if good and type(data)=="string" then
+                        data=data:match("^%s*(.-)%s*$") or ""
+                        if #data>0 and #data<=512 then return data end
+                    end
+                end
+            end
+            return ""
+        end
+        L.SavePlainKey=function(key)
+            key=type(key)=="string" and key:match("^%s*(.-)%s*$") or ""
+            if key=="" or not (io and type(io.open)=="function") then return false end
+            local wrote=false
+            for _,path in ipairs(plainKeyPaths()) do
+                local ok=g_vipserver_ESPWriteSettings(path,key)
+                if ok then wrote=true end
+            end
+            return wrote
+        end
         local function recover()
             if L.IdentityPinned then return true end
             local identities,legacy,issues={},{},{}
@@ -1555,15 +1596,23 @@ end)()
                         if record.Seed==L.Seed and record.Key~="" then L.Key=record.Key;break end
                     end
                 end
+                -- Last resort: the plaintext backup written on the last attempt.
+                if L.Key=="" and type(L.LoadPlainKey)=="function" then
+                    L.Key=L.LoadPlainKey() or ""
+                end
                 L.IdentityPinned=true;L.IdentityPersisted=true;L.HasIdentityRecord=first.Identity
                 L.IdentityError=nil;L.Dirty=true
                 L.Diagnostics.Identity=first.Identity and "restored" or "legacy_migration"
                 return true
             end
             if #issues>0 then
+                local plain=type(L.LoadPlainKey)=="function" and L.LoadPlainKey() or ""
+                if plain~="" then L.Key=plain;L.IdentityError=nil;L.Diagnostics.Identity="plain_key_recovery";return true end
                 L.IdentityError="DEVICE_CACHE_RECOVERY_REQUIRED";L.Diagnostics.Identity="recovery_required";return false
             end
-            L.IdentityError=nil;L.Diagnostics.Identity="new_install";return true
+            L.IdentityError=nil;L.Diagnostics.Identity="new_install"
+            if L.Key=="" and type(L.LoadPlainKey)=="function" then L.Key=L.LoadPlainKey() or "" end
+            return true
         end
         local function payload(key,seed)
             return 'return { Version = 1, Scope = "'..L.Scope..'", KeyHex = "'..hex(key)
@@ -1656,6 +1705,7 @@ end)()
                 L.Status=message;L.Pending=phase=="pending"
                 if phase=="active" then
                     L.Authorized=true;L.Key=L.AttemptKey or L.Key;L.Save()
+                    if type(L.SavePlainKey)=="function" then pcall(L.SavePlainKey,L.Key) end
                     if _G.g_vipserver_LoadExtraSettings then pcall(_G.g_vipserver_LoadExtraSettings) end
                     destroy(L.LoginUI);L.LoginUI=nil
                 else L.Authorized=false end
@@ -1674,7 +1724,9 @@ end)()
         L.Authorized=L.Auth.IsAuthorized()
         L.Login=function(key)
             if L.Authorized or L.Pending then return false end
+            L.AutoTried=true
             L.AttemptKey=type(key)=="string" and key:match("^%s*(.-)%s*$") or ""
+            if L.AttemptKey~="" and type(L.SavePlainKey)=="function" then pcall(L.SavePlainKey,L.AttemptKey) end
             local ok,result=pcall(L.Auth.Login,L.AttemptKey)
             if not ok then L.Status="Login could not start";L.Pending=false;L.NeedsUpdate=true;wake();return false end
             return result
@@ -1694,6 +1746,12 @@ end)()
                 return
             end
             local p=parent()
+            -- Saved key present: verify it automatically once per process so
+            -- the returning user does not need to paste anything.
+            if not L.Pending and not L.AutoTried and type(L.Key)=="string" and L.Key~="" then
+                L.AutoTried=true
+                L.Login(L.Key)
+            end
             if L.LoginUI and (not valid(L.LoginUI.Container) or p~=L.LoginUI.Parent) then destroy(L.LoginUI);L.LoginUI=nil end
             if not L.LoginUI then
                 local d=UI.Build("login",L.Key,L.Status,L.Login)
@@ -5815,16 +5873,6 @@ do
         F.MarkDirty(true)
         return true
     end
-    F.SetAimSpeed=function(value)
-        local previousSpeed=settings.AimSpeed
-        settings.AimSpeed=number(value,100,120,100)
-        if settings.AimSpeed~=previousSpeed then
-            F.AimLastClock=nil;F.AimDue=0
-            if _G.XthrlenState then _G.XthrlenState.offPitch=0;_G.XthrlenState.offYaw=0 end
-        end
-        F.MarkDirty()
-    end
-    F.SetAimTarget=function(value) settings.AimTarget=number(value,1,3,1);F.MarkDirty(true) end
     -- V9.3: Aimbot V1 tuning. Every write lands on knobs the aim loop already
     -- reads (AimTouchHip*/Scope*/Sniper*), so a change is effective next frame.
     local function aimTouchField(suffix,value)
@@ -5834,13 +5882,51 @@ do
         data["AimTouchScope"..suffix]=value
         data["AimTouchSniper"..suffix]=value
     end
+    -- Push every saved Aimbot value onto the live engine fields. The menu
+    -- sliders used to change only settings.*, so the engine kept the values it
+    -- read once at startup (dead sliders). Calling this on enable and on every
+    -- slider move keeps the section in sync with the aim loop.
+    local function applyAimTuning()
+        local data=_G.XthrlenState and _G.XthrlenState.CustomTextData
+        if not data then return end
+        data.AimTouchHipBone=settings.AimTarget
+        data.AimTouchScopeBone=settings.AimTarget
+        data.AimTouchSniperBone=settings.AimTarget
+        data.AimTouchHipSpeed=settings.AimSpeed
+        data.AimTouchScopeSpeed=settings.AimSpeed
+        data.AimTouchSniperSpeed=settings.AimSpeed
+        data.AimTouchHipFOV=settings.AimFOV
+        data.AimTouchScopeFOV=settings.AimFOV
+        data.AimTouchSniperFOV=settings.AimFOV
+        data.AimTouchHipDist=settings.AimDist
+        data.AimTouchScopeDist=settings.AimDist
+        data.AimTouchSniperDist=settings.AimDist
+    end
+    F.ApplyAimTuning=applyAimTuning
+    F.SetAimSpeed=function(value)
+        local previousSpeed=settings.AimSpeed
+        settings.AimSpeed=number(value,100,120,100)
+        aimTouchField("Speed",settings.AimSpeed)
+        if settings.AimSpeed~=previousSpeed then
+            F.AimLastClock=nil;F.AimDue=0
+            if _G.XthrlenState then _G.XthrlenState.offPitch=0;_G.XthrlenState.offYaw=0 end
+        end
+        F.MarkDirty()
+    end
+    F.SetAimTarget=function(value)
+        settings.AimTarget=number(value,1,3,1)
+        aimTouchField("Bone",settings.AimTarget)
+        F.MarkDirty(true)
+    end
     F.SetAimFOV=function(value)
         settings.AimFOV=number(value,10,100,30)
+        aimTouchField("FOV",settings.AimFOV)
         F.AimLastClock=nil;F.AimDue=0
         F.MarkDirty(true)
     end
     F.SetAimDist=function(value)
         settings.AimDist=number(value,50,400,120)
+        aimTouchField("Dist",settings.AimDist)
         F.AimLastClock=nil;F.AimDue=0
         F.MarkDirty(true)
     end
@@ -5900,6 +5986,7 @@ do
             data.AimTouchSGSpeed = on and settings.ManualAimSpeed or settings.AimSpeed
             data.AimTouchSGFOV   = on and settings.ManualAimFOV or math.max(40,settings.AimFOV)
             data.AimTouchSGDist  = on and settings.ManualAimDist or 30
+            data.AimTouchSGBone  = on and settings.ManualAimTarget or 2
         end
         F.AimLastClock=nil;F.AimDue=0
     end
@@ -5971,6 +6058,7 @@ do
         settings.AimEnabled=mode==1
         settings.Aim2Enabled=mode==2
         _G.XthrlenConfig.AimTouchEnable=settings.AimEnabled
+        if settings.AimEnabled and type(F.ApplyAimTuning)=="function" then F.ApplyAimTuning() end
         if not settings.AimEnabled then
             _G.XthrlenState.offPitch=0;_G.XthrlenState.offYaw=0;F.AimLastClock=nil
         end
@@ -6390,14 +6478,14 @@ _G.XthrlenConfig.AimTouchMortar        = false
 _G.XthrlenConfig.EspFovCircle          = false
 
 _G.XthrlenState.CustomTextData.AimTouchHipPrio    = 1
-_G.XthrlenState.CustomTextData.AimTouchHipBone    = 1
+_G.XthrlenState.CustomTextData.AimTouchHipBone    = _G.LunarFeatures.Settings.AimTarget
 _G.XthrlenState.CustomTextData.AimTouchHipCond    = 1
 _G.XthrlenState.CustomTextData.AimTouchHipSpeed   = _G.LunarFeatures.Settings.AimSpeed
 _G.XthrlenState.CustomTextData.AimTouchHipDist    = _G.LunarFeatures.Settings.AimDist
 _G.XthrlenState.CustomTextData.AimTouchHipFOV     = _G.LunarFeatures.Settings.AimFOV
 
 _G.XthrlenState.CustomTextData.AimTouchScopePrio   = 1
-_G.XthrlenState.CustomTextData.AimTouchScopeBone   = 1
+_G.XthrlenState.CustomTextData.AimTouchScopeBone   = _G.LunarFeatures.Settings.AimTarget
 _G.XthrlenState.CustomTextData.AimTouchScopeCond   = 1
 _G.XthrlenState.CustomTextData.AimTouchScopeSpeed  = _G.LunarFeatures.Settings.AimSpeed
 _G.XthrlenState.CustomTextData.AimTouchScopeDist   = _G.LunarFeatures.Settings.AimDist
@@ -6407,6 +6495,7 @@ _G.XthrlenState.CustomTextData.AimTouchScopePred   = _G.LunarFeatures.Settings.A
 _G.XthrlenState.CustomTextData.AimTouchSniperDist   = _G.LunarFeatures.Settings.AimDist
 _G.XthrlenState.CustomTextData.AimTouchSniperFOV    = _G.LunarFeatures.Settings.AimFOV
 _G.XthrlenState.CustomTextData.AimTouchSniperSpeed  = _G.LunarFeatures.Settings.AimSpeed
+_G.XthrlenState.CustomTextData.AimTouchSniperBone   = _G.LunarFeatures.Settings.AimTarget
 _G.XthrlenState.CustomTextData.AimTouchSniperPred   = _G.LunarFeatures.Settings.AimScopePred
 
 _G.XthrlenState.CustomTextData.AimTouchSGCond   = 2
@@ -6618,7 +6707,7 @@ _G.AimTouch = function()
                 cond = _G.XthrlenState.CustomTextData.AimTouchScopeCond or 1
                 if cond == 1 and not isFiring then return end
                 prioMode = _G.XthrlenState.CustomTextData.AimTouchScopePrio or 1
-                boneIdx = 1
+                boneIdx = _G.XthrlenState.CustomTextData.AimTouchScopeBone or 1
                 speedVal = _G.XthrlenState.CustomTextData.AimTouchScopeSpeed or 100
                 fovVal = _G.XthrlenState.CustomTextData.AimTouchScopeFOV or 30
                 maxDistMeters = _G.XthrlenState.CustomTextData.AimTouchScopeDist or 100
@@ -6633,7 +6722,7 @@ _G.AimTouch = function()
             cond = _G.XthrlenState.CustomTextData.AimTouchHipCond or 1
             if cond == 1 and not isFiring then return end 
             prioMode = _G.XthrlenState.CustomTextData.AimTouchHipPrio or 1
-            boneIdx = 1
+            boneIdx = _G.XthrlenState.CustomTextData.AimTouchHipBone or 1
             speedVal = _G.XthrlenState.CustomTextData.AimTouchHipSpeed or 100
             fovVal = _G.XthrlenState.CustomTextData.AimTouchHipFOV or 30
             maxDistMeters = _G.XthrlenState.CustomTextData.AimTouchHipDist or 100
