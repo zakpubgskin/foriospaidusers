@@ -1195,6 +1195,12 @@ local function VIP_SkinCTD()
     return _G.LexusState.CustomTextData
 end
 
+-- Native menu may pass the value as the 2nd arg or as the 1st arg (nil 2nd).
+local function VIP_Val(c, v)
+    if v == nil then return c end
+    return v
+end
+
 -- ---- skin selection persistence (simple, guarded) ----
 local VIP_SKIN_KEYS = { "Suit", "Bag", "Helmet", "M416", "AKM", "SCAR", "M762", "AUG", "UMP", "UZI",
     "Groza", "S12K", "DBS", "ASM", "QBZ", "Honey", "M16A4", "ACE32", "Kar98k", "M24", "AWM",
@@ -1297,9 +1303,10 @@ end
 
 local function VIP_BuildSkinStack(AliasMap)
     local stack = {}
-    stack[#stack+1] = { Key = "ModMenu_ModSkin", UI = AliasMap.TitleSwitcher, Text = "MOD SKIN (ALL)", ExpandIndex = 0,
+    local titleUI = AliasMap.TitleSwitcher or AliasMap.CompactSwitcher or AliasMap.Switcher
+    stack[#stack+1] = { Key = "ModMenu_ModSkin", UI = titleUI, Text = "MOD SKIN (ALL)", ExpandIndex = 0,
         GetFunc = function() return _G.LexusConfig.ModSkin == true end,
-        SetFunc = function(c, v) _G.LexusConfig.ModSkin = (v == true or v == 1); _G.LastSkinUpdateTime = nil; pcall(_G.VIP_SaveSkinSettings); return true end }
+        SetFunc = function(c, v) local val = VIP_Val(c, v); _G.LexusConfig.ModSkin = (val == true or val == 1); _G.LastSkinUpdateTime = nil; pcall(_G.VIP_SaveSkinSettings); return true end }
 
     local function addSlider(key, label, maxN, applyFn)
         stack[#stack+1] = {
@@ -1312,7 +1319,7 @@ local function VIP_BuildSkinStack(AliasMap)
                 return v
             end,
             SetFunc = function(c, v)
-                local i = math.floor((tonumber(v) or 1) + 0.5)
+                local i = math.floor((tonumber(VIP_Val(c, v)) or 1) + 0.5)
                 if i < 1 then i = 1 elseif i > maxN then i = maxN end
                 VIP_SkinCTD()["Skin" .. key] = i
                 if applyFn then pcall(applyFn, i) end
@@ -1376,11 +1383,35 @@ local function VIP_BuildSkinStack(AliasMap)
 
     stack[#stack+1] = { Key = "ModMenu_SkinAttachment", UI = AliasMap.Switcher, Text = "   Attachment Skin (auto)", ExpandHandle = "ModMenu_ModSkin",
         GetFunc = function() return _G.LexusConfig.SkinAttachment ~= false end,
-        SetFunc = function(c, v) _G.LexusConfig.SkinAttachment = (v == true or v == 1); _G.LastSkinUpdateTime = nil; pcall(_G.VIP_SaveSkinSettings); return true end }
+        SetFunc = function(c, v) local val = VIP_Val(c, v); _G.LexusConfig.SkinAttachment = (val == true or val == 1); _G.LastSkinUpdateTime = nil; pcall(_G.VIP_SaveSkinSettings); return true end }
     stack[#stack+1] = { Key = "ModMenu_SkinDeadBox", UI = AliasMap.Switcher, Text = "   DeadBox Skin", ExpandHandle = "ModMenu_ModSkin",
         GetFunc = function() return _G.LexusConfig.SkinDeadBox == true end,
-        SetFunc = function(c, v) _G.LexusConfig.SkinDeadBox = (v == true or v == 1); pcall(_G.VIP_SaveSkinSettings); return true end }
+        SetFunc = function(c, v) local val = VIP_Val(c, v); _G.LexusConfig.SkinDeadBox = (val == true or val == 1); pcall(_G.VIP_SaveSkinSettings); return true end }
     return stack
+end
+
+local function VIP_GetAliasMap()
+    if type(_G.VIP_SkinAlias) == "table" and type(_G.VIP_SkinAlias.Slider) == "table" then
+        return _G.VIP_SkinAlias
+    end
+    local name = "client.slua.umg.NewSetting.Item.AliasMap"
+    local ok, AliasMap = pcall(require, name)
+    if (not ok or type(AliasMap) ~= "table") and package and package.loaded then
+        package.loaded[name] = nil
+        ok, AliasMap = pcall(require, name)
+    end
+    if (not ok or type(AliasMap) ~= "table") and package and package.loaded then
+        AliasMap = package.loaded[name]
+    end
+    if type(AliasMap) == "table" and type(AliasMap.Slider) ~= "table" then
+        local st = _G.LunarNativeSettingsRuntime
+        if type(st) == "table" and type(st.Slider) == "table" then AliasMap.Slider = st.Slider end
+    end
+    if type(AliasMap) == "table" and type(AliasMap.Slider) == "table" then
+        _G.VIP_SkinAlias = AliasMap
+        return AliasMap
+    end
+    return nil
 end
 
 function _G.VIP_InstallSkinMenu()
@@ -1389,8 +1420,8 @@ function _G.VIP_InstallSkinMenu()
     local page = state.Page
     if type(page.Category) ~= "table" then return false end
 
-    local ok, AliasMap = pcall(require, "client.slua.umg.NewSetting.Item.AliasMap")
-    if not ok or type(AliasMap) ~= "table" or type(AliasMap.Slider) ~= "table" then return false end
+    local AliasMap = VIP_GetAliasMap()
+    if not AliasMap then return false end
     local stack = _G.VIP_SkinStack
     if type(stack) ~= "table" then
         stack = VIP_BuildSkinStack(AliasMap)
@@ -1399,14 +1430,28 @@ function _G.VIP_InstallSkinMenu()
     for _, cat in ipairs(page.Category) do
         if type(cat) == "table" and (cat.Key == "Lunar_Skins" or cat.Text == "SKINS") then
             cat.Stack = stack
+            _G.__VIP_SkinMenuInstalled = true
             return true
         end
     end
     page.Category[#page.Category+1] = { Key = "Lunar_Skins", Text = "SKINS", Stack = stack }
+    _G.__VIP_SkinMenuInstalled = true
     return true
 end
 
--- keep the SKINS tab alive if the native page is rebuilt (see VIP_SkinTick)
+-- Re-inject SKINS every time the native settings page is ensured/rebuilt.
+-- The mod calls state.Ensure() right before it injects the catalog into the
+-- settings UI, so wrapping it guarantees the SKINS tab is present.
+if type(_G.g_vipserver_EnsureHackMenu) == "function" and not _G.__VIP_SkinMenuHooked then
+    local _origEnsure = _G.g_vipserver_EnsureHackMenu
+    _G.g_vipserver_EnsureHackMenu = function(...)
+        local r = _origEnsure(...)
+        pcall(_G.VIP_InstallSkinMenu)
+        if type(_G.VIP_EnsureSkinTimer) == "function" then pcall(_G.VIP_EnsureSkinTimer) end
+        return r
+    end
+    _G.__VIP_SkinMenuHooked = true
+end
 pcall(_G.VIP_InstallSkinMenu)
 
 -- ====================================================================
@@ -1415,25 +1460,49 @@ pcall(_G.VIP_InstallSkinMenu)
 pcall(_G.VIP_LoadSkinSettings)
 pcall(InitializeSkinBypass)
 
-local function VIP_StartSkinTimer()
+local function VIP_SkinTimerCallback() pcall(_G.VIP_SkinTick) end
+
+function _G.VIP_EnsureSkinTimer()
+    if _G.__VIP_SkinTimerStarted then return true end
+    -- 1) common.time_ticker timer
     local ok, ticker = pcall(require, "common.time_ticker")
-    if ok and ticker then
+    if not ok or not ticker then ticker = package and package.loaded and package.loaded["common.time_ticker"] end
+    if type(ticker) == "table" then
         if type(ticker.AddTimer) == "function" then
-            local ok2 = pcall(ticker.AddTimer, 1.0, true, function() pcall(_G.VIP_SkinTick) end)
-            if ok2 then return true end
+            local ok2 = pcall(ticker.AddTimer, 1.0, true, VIP_SkinTimerCallback)
+            if ok2 then _G.__VIP_SkinTimerStarted = true return true end
         end
         if type(ticker.AddTimerOnce) == "function" then
             local function again()
-                pcall(_G.VIP_SkinTick)
+                VIP_SkinTimerCallback()
                 pcall(ticker.AddTimerOnce, 1.0, again)
             end
             local ok2 = pcall(ticker.AddTimerOnce, 1.0, again)
-            if ok2 then return true end
+            if ok2 then _G.__VIP_SkinTimerStarted = true return true end
         end
     end
-    return false
+    -- 2) Fall back to a game timer on the GameInstance
+    pcall(function()
+        local ui_util = require("client.common.ui_util")
+        local gi = ui_util and ui_util.GetGameInstance and ui_util.GetGameInstance()
+        if gi and type(gi.AddGameTimer) == "function" then
+            local okT, t = pcall(function() return gi:AddGameTimer(1.0, true, VIP_SkinTimerCallback) end)
+            if okT and t then _G.__VIP_SkinTimerStarted = true return end
+        end
+    end)
+    if _G.__VIP_SkinTimerStarted then return true end
+    -- 3) Not ready yet: retry once shortly if any timer facility exists
+    pcall(function()
+        if type(ticker) == "table" and type(ticker.AddTimerOnce) == "function" then
+            pcall(ticker.AddTimerOnce, 2.0, function()
+                if not _G.__VIP_SkinTimerStarted then _G.VIP_EnsureSkinTimer() end
+            end)
+        end
+    end)
+    return _G.__VIP_SkinTimerStarted == true
 end
-VIP_StartSkinTimer()
+
+_G.VIP_EnsureSkinTimer()
 pcall(_G.VIP_SkinTick)
 
 return originalExport
