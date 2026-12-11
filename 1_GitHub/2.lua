@@ -1305,17 +1305,23 @@ function _G.VIP_LoadSkinSettings()
     end)
 end
 
-local function VIP_BuildSkinStack(AliasMap)
-    local stack = {}
+local function VIP_BuildSkinRows(AliasMap, prefix, expandKey, headerText)
+    prefix = prefix or ""
+    expandKey = expandKey or "ModMenu_ModSkin"
+    local rows = {}
     local titleUI = AliasMap.TitleSwitcher or AliasMap.CompactSwitcher or AliasMap.Switcher
-    stack[#stack+1] = { Key = "ModMenu_ModSkin", UI = titleUI, Text = "MOD SKIN (ALL)", ExpandIndex = 0,
+    rows[#rows+1] = { Key = expandKey, UI = titleUI, Text = headerText or "MOD SKIN (ALL)", ExpandIndex = 0,
         GetFunc = function() return _G.LexusConfig.ModSkin == true end,
         SetFunc = function(c, v) local val = VIP_Val(c, v); _G.LexusConfig.ModSkin = (val == true or val == 1); _G.LastSkinUpdateTime = nil; pcall(_G.VIP_SaveSkinSettings); return true end }
 
+    local sliderUI = AliasMap.Slider
+    local hasSlider = type(sliderUI) == "table"
+
     local function addSlider(key, label, maxN, applyFn)
-        stack[#stack+1] = {
-            Key = "ModMenu_Skin_" .. key, UI = AliasMap.Slider, Text = label,
-            ExpandHandle = "ModMenu_ModSkin",
+        if not hasSlider then return end
+        rows[#rows+1] = {
+            Key = prefix .. "Skin_" .. key, UI = sliderUI, Text = label,
+            ExpandHandle = expandKey,
             Min = 1, Max = maxN, MinValue = 1, MaxValue = maxN, min = 1, max = maxN,
             GetFunc = function()
                 local v = tonumber(VIP_SkinCTD()["Skin" .. key]) or 1
@@ -1385,13 +1391,18 @@ local function VIP_BuildSkinStack(AliasMap)
         end)
     end
 
-    stack[#stack+1] = { Key = "ModMenu_SkinAttachment", UI = AliasMap.Switcher, Text = "   Attachment Skin (auto)", ExpandHandle = "ModMenu_ModSkin",
+    rows[#rows+1] = { Key = prefix .. "SkinAttachment", UI = AliasMap.Switcher, Text = "   Attachment Skin (auto)", ExpandHandle = expandKey,
         GetFunc = function() return _G.LexusConfig.SkinAttachment ~= false end,
         SetFunc = function(c, v) local val = VIP_Val(c, v); _G.LexusConfig.SkinAttachment = (val == true or val == 1); _G.LastSkinUpdateTime = nil; pcall(_G.VIP_SaveSkinSettings); return true end }
-    stack[#stack+1] = { Key = "ModMenu_SkinDeadBox", UI = AliasMap.Switcher, Text = "   DeadBox Skin", ExpandHandle = "ModMenu_ModSkin",
+    rows[#rows+1] = { Key = prefix .. "SkinDeadBox", UI = AliasMap.Switcher, Text = "   DeadBox Skin", ExpandHandle = expandKey,
         GetFunc = function() return _G.LexusConfig.SkinDeadBox == true end,
         SetFunc = function(c, v) local val = VIP_Val(c, v); _G.LexusConfig.SkinDeadBox = (val == true or val == 1); pcall(_G.VIP_SaveSkinSettings); return true end }
-    return stack
+    rows.__hasSliders = hasSlider
+    return rows
+end
+
+local function VIP_BuildSkinStack(AliasMap)
+    return VIP_BuildSkinRows(AliasMap, "ModMenu_", "ModMenu_ModSkin", "MOD SKIN (ALL)")
 end
 
 local function VIP_GetAliasMap()
@@ -1426,19 +1437,47 @@ function _G.VIP_InstallSkinMenu()
 
     local AliasMap = VIP_GetAliasMap()
     if not AliasMap then return false end
+
+    local sliderReady = type(AliasMap.Slider) == "table"
     local stack = _G.VIP_SkinStack
-    if type(stack) ~= "table" then
+    if type(stack) ~= "table" or (sliderReady and not stack.__hasSliders) then
         stack = VIP_BuildSkinStack(AliasMap)
         _G.VIP_SkinStack = stack
     end
-    for _, cat in ipairs(page.Category) do
-        if type(cat) == "table" and (cat.Key == "Lunar_Skins" or cat.Text == "SKINS") then
-            cat.Stack = stack
-            _G.__VIP_SkinMenuInstalled = true
-            return true
+
+    -- Locate our tab and the EXTRA FEATURES tab.
+    local existing, extraIdx, extraCat = nil, nil, nil
+    for idx, cat in ipairs(page.Category) do
+        if type(cat) == "table" then
+            if cat.Key == "Lunar_Skins" then existing = cat end
+            if cat.Key ~= "Lunar_Skins" and (cat.Key == "Lunar_Other" or tostring(cat.Text):upper():find("EXTRA") ~= nil) then
+                extraIdx, extraCat = idx, cat
+            end
         end
     end
-    page.Category[#page.Category+1] = { Key = "Lunar_Skins", Text = "SKINS", Stack = stack }
+
+    -- 1) Dedicated "SKINS VIP" tab, placed right after EXTRA FEATURES.
+    if existing then
+        existing.Text = "SKINS VIP"
+        existing.Stack = stack
+    else
+        local insertAt = extraIdx and (extraIdx + 1) or (#page.Category + 1)
+        table.insert(page.Category, insertAt, { Key = "Lunar_Skins", Text = "SKINS VIP", Stack = stack })
+    end
+
+    -- 2) Backup: also expose the controls inside EXTRA FEATURES, so the user
+    --    can always reach them even if the native tab bar won't render a 6th tab.
+    if extraCat and type(extraCat.Stack) == "table" then
+        local already = false
+        for _, row in ipairs(extraCat.Stack) do
+            if type(row) == "table" and row.Key == "VipSkinX_Header" then already = true break end
+        end
+        if not already then
+            local rows = VIP_BuildSkinRows(AliasMap, "VipSkinX_", "VipSkinX_Header", "SKINS VIP")
+            for _, row in ipairs(rows) do extraCat.Stack[#extraCat.Stack + 1] = row end
+        end
+    end
+
     _G.__VIP_SkinMenuInstalled = true
     return true
 end
