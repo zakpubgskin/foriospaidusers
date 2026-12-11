@@ -498,8 +498,7 @@ end
 
 -- Persistent ESP feature settings.
 local g_vipserver_ESPOptionDefaults = {
-    Name=false, Line=false, Box=false, Health=false, Distance=false, Skeleton=false, Counter=false,
-    GrenadeESP=false, GrenadeWarning=false
+    Name=false, Line=false, Box=false, Health=false, Distance=false, Skeleton=false, Counter=false
 }
 _G.g_vipserver_ESPOptions = _G.g_vipserver_ESPOptions or {}
 for k,v in pairs(g_vipserver_ESPOptionDefaults) do
@@ -1936,14 +1935,12 @@ do
             SetFunc=function(c,v) return featureState().SetESP(version,key,value(c,v)) end}
     end
     local V1={espAll(1)}
-    for _,entry in ipairs({{"Name","ESP Name (enemy name)"},{"Line","ESP Line (line to enemy)"},{"Health","ESP Health (HP bar)"},{"Distance","ESP Distance (meter)"},{"EnemyCounter","ESP Counter (enemy count)"},
-        {"GrenadeESP","Grenade / Smoke ESP"},{"GrenadeWarning","Grenade Warning"}}) do
+    for _,entry in ipairs({{"Name","ESP Name (enemy name)"},{"Line","ESP Line (line to enemy)"},{"Health","ESP Health (HP bar)"},{"Distance","ESP Distance (meter)"},{"EnemyCounter","ESP Counter (enemy count)"}}) do
         V1[#V1+1]=espSwitch(1,entry[1],entry[2])
     end
     local V2={espAll(2),
         espSwitch(2,"Name","ESP Name"),espSwitch(2,"Line","ESP Line"),espSwitch(2,"Box","ESP Box (2D box)"),
-        espSwitch(2,"Health","ESP Health"),espSwitch(2,"Distance","ESP Distance"),espSwitch(2,"Skeleton","ESP Skeleton"),espSwitch(2,"Counter","ESP Counter"),
-        espSwitch(2,"GrenadeESP","Grenade / Smoke ESP"),espSwitch(2,"GrenadeWarning","Grenade Warning")}
+        espSwitch(2,"Health","ESP Health"),espSwitch(2,"Distance","ESP Distance"),espSwitch(2,"Skeleton","ESP Skeleton"),espSwitch(2,"Counter","ESP Counter")}
     -- Clean EXTRA FEATURES section.
     local Other={
         {Key="LunarWall",UI=AliasMap.Switcher,Text="✦ WALL HACK  (Master)",ExpandIndex=0,EventType=F.ESPSettingsEventType,EventID=3,GetFunc=function() return featureState().Settings.WallEnabled end,
@@ -5001,372 +4998,11 @@ ESPShared.Events.Clearers[#ESPShared.Events.Clearers+1]=function(actor)
     ESPShared.Events.ClearIn(g_vipserver_ShotESP,g_vipserver_ESPPrune,actor)
 end
 
--- ============================================================
--- GRENADE / SMOKE TRACKER  (shared by ESP V1 and ESP V2)
--- Locates thrown grenades (moving projectiles) and ground grenades/
--- smoke, then draws labels + fuse warnings through the game HUD.
--- All scans are cached/throttled so this does not hurt FPS.
--- ============================================================
-local g_vipserver_GrenadeState = {
-    Active = {}, Items = {}, LastScan = -999, LastClean = 0,
-    Bomb = setmetatable({}, { __mode = "k" }),
-    NonBomb = setmetatable({}, { __mode = "k" }),
-    Timers = setmetatable({}, { __mode = "k" }),
-    GameTime = 0, GameStatics = nil, ActorClass = nil, ActorArray = nil,
-}
-local GRENADE_NAMES = {
-    [1]="FRAG", [2]="SMOKE", [3]="MOLOTOV", [5]="SMOKE LAUNCHER",
-}
--- Every type keeps its own colour, even while the warning is active.
-local GRENADE_COLORS = {
-    [1]={R=255,G=80,B=80,A=255},       -- FRAG: red
-    [2]={R=190,G=230,B=255,A=255},     -- SMOKE: light blue
-    [3]={R=255,G=150,B=40,A=255},      -- MOLOTOV: orange
-    [5]={R=140,G=255,B=140,A=255},     -- SMOKE LAUNCHER: green
-}
--- Type-specific icon above each grenade; a darker offset copy adds 3D depth.
-local GRENADE_ICONS = {
-    [1]="(*)", [2]="(O)", [3]="/\\", [5]="[=]",
-}
-local function g_vipserver_GrenadeShadow(color)
-    return {
-        R=math.floor(color.R * 0.32),
-        G=math.floor(color.G * 0.32),
-        B=math.floor(color.B * 0.32),
-        A=255,
-    }
-end
-
-local function g_vipserver_GrenadeKindByName(name)
-    if type(name) ~= "string" then return 0 end
-    local n = name:lower()
-    if n:find("m79",1,true) or n:find("launcher",1,true) then return 5 end
-    if n:find("smoke",1,true) then return 2 end
-    if n:find("burn",1,true) or n:find("molotov",1,true) then return 3 end
-    if n:find("grenade",1,true) or n:find("frag",1,true) then return 1 end
-    return 0
-end
-
-local function g_vipserver_GrenadeKindByID(id)
-    id = tonumber(id) or 0
-    if id == 602002 then return 2 end
-    if id == 602003 then return 3 end
-    if id == 602004 then return 1 end
-    return 0
-end
-
-local function g_vipserver_GrenadeEnsureClasses()
-    local state = g_vipserver_GrenadeState
-    if state.GameStatics then return true end
-    local okGS, gs = pcall(function() return import("GameplayStatics") end)
-    local okAC, ac = pcall(function() return import("Actor") end)
-    if not okGS or not okAC or not gs or not ac then return false end
-    state.GameStatics = gs
-    state.ActorClass = ac
-    state.ActorArray = slua.Array(UEnums.EPropertyClass.Object, ac)
-    return true
-end
-
-local function g_vipserver_GrenadeScan(pc)
-    local state = g_vipserver_GrenadeState
-    local now = g_vipserver_ESPNow()
-    if (now - state.LastScan) < 0.45 then return end
-    state.LastScan = now
-    if not g_vipserver_GrenadeEnsureClasses() then return end
-    local world = g_vipserver_ESPWorld() or pc
-    local actors = nil
-    -- The reference implementation uses GameInstance as the world-context
-    -- object; try it first, then the raw world/controller as fallbacks.
-    pcall(function()
-        local ui = require("client.common.ui_util")
-        local gi = ui and ui.GetGameInstance and ui.GetGameInstance()
-        if gi then
-            actors = state.GameStatics.GetAllActorsOfClass(gi, state.ActorClass, state.ActorArray)
-        end
-    end)
-    if not actors then
-        pcall(function()
-            actors = state.GameStatics.GetAllActorsOfClass(world, state.ActorClass, state.ActorArray)
-        end)
-    end
-    local active, items = {}, {}
-    if actors then
-        local count = type(actors.Num) == "function" and actors:Num() or #actors
-        for i = 1, count do
-            local actor = type(actors.Get) == "function" and actors:Get(i - 1) or actors[i]
-            if g_vipserver_ESPValid(actor) and not actor.bHidden and not actor.bTearOff then
-                local cached = state.Bomb[actor]
-                if not state.NonBomb[actor] and not cached then
-                    local name = nil
-                    pcall(function()
-                        name = type(actor.GetName) == "function" and actor:GetName() or tostring(actor)
-                    end)
-                    local kind = g_vipserver_GrenadeKindByName(name)
-                    local isItem = false
-                    if kind > 0 then
-                        local lower = name:lower()
-                        if lower:find("projectile",1,true) or lower:find("thrown",1,true) then
-                            isItem = false -- active flying grenade (moves with the throw)
-                        else
-                            isItem = true  -- grenade/smoke lying on the ground
-                            if kind == 3 and not (lower:find("pickup",1,true)
-                                or lower:find("wrapper",1,true) or lower:find("weapon",1,true)) then
-                                kind = 0
-                            elseif kind == 5 then
-                                local parent = nil
-                                pcall(function()
-                                    if type(actor.GetAttachParentActor) == "function" then
-                                        parent = actor:GetAttachParentActor()
-                                    end
-                                end)
-                                if not g_vipserver_ESPValid(parent) then kind = 0 end
-                            end
-                        end
-                    end
-                    if kind <= 0 then
-                        local id = nil
-                        pcall(function()
-                            if type(actor.GetItemDefineID) == "function" then
-                                local d = actor:GetItemDefineID()
-                                id = d and d.TypeSpecificID or nil
-                            end
-                            id = id or actor.ItemID or actor.ItemDefineID or actor.ItemDefineId
-                        end)
-                        kind = g_vipserver_GrenadeKindByID(id)
-                        if kind > 0 then isItem = true end
-                    end
-                    if kind > 0 then
-                        cached = { kind = kind, isItem = isItem }
-                        state.Bomb[actor] = cached
-                    else
-                        state.NonBomb[actor] = true
-                    end
-                end
-                if cached then
-                    local pending = false
-                    pcall(function()
-                        if type(actor.IsPendingKill) == "function" then pending = actor:IsPendingKill() end
-                    end)
-                    if pending then
-                        state.Bomb[actor] = nil
-                        state.Timers[actor] = nil
-                    elseif cached.isItem then
-                        items[#items + 1] = { actor = actor, kind = cached.kind }
-                    else
-                        active[#active + 1] = { actor = actor, kind = cached.kind }
-                    end
-                end
-            end
-        end
-    end
-    state.Active, state.Items = active, items
-    pcall(function() state.GameTime = state.GameStatics.GetTimeSeconds(world or pc) or now end)
-    state.GameTime = tonumber(state.GameTime) or now
-end
-
-local function g_vipserver_GrenadeTimeLeft(actor, kind, gameTime)
-    local left = nil
-    pcall(function()
-        if actor.ExplosionTime then left = actor.ExplosionTime - gameTime
-        elseif actor.ExplodeTime then left = actor.ExplodeTime - gameTime end
-    end)
-    left = tonumber(left)
-    if left and left > 0 and left <= 60 then return left end
-    local state = g_vipserver_GrenadeState
-    if not state.Timers[actor] then state.Timers[actor] = gameTime end
-    local maxTime = 7.0
-    if kind == 2 then maxTime = 45.0
-    elseif kind == 3 then maxTime = 12.0
-    elseif kind == 5 then maxTime = 45.0 end
-    left = maxTime - (gameTime - state.Timers[actor])
-    if left < 0 then left = 0 end
-    return left
-end
-
--- Real 3D wireframe icon above each grenade. Function availability is probed
--- once, but the shape is drawn every tick so the short-lived debug line stays
--- visible. On builds without these calls, the text icon below remains active.
--- Shapes: sphere = frag/launcher, cube = smoke/molotov.
-local function g_vipserver_GrenadeDraw3D(actor, kind, color, isActive)
-    local state = g_vipserver_GrenadeState
-    if not state.Probed3D then
-        state.Probed3D = true
-        if UKismetSystemLibrary then
-            if type(UKismetSystemLibrary.DrawDebugSphere) == "function" then
-                state.DrawSphere = UKismetSystemLibrary.DrawDebugSphere
-            end
-            if type(UKismetSystemLibrary.DrawDebugBox) == "function" then
-                state.DrawBox = UKismetSystemLibrary.DrawDebugBox
-            end
-        end
-        pcall(function()
-            local rotClass = _G.FRotator or import("Rotator")
-            if not rotClass then return end
-            local ok, rot = pcall(rotClass, 0, 0, 0)
-            if ok and rot then state.Rotator = rot end
-        end)
-    end
-    local useBox = (kind == 2 or kind == 3) and state.DrawBox ~= nil
-    local drawFn = useBox and state.DrawBox or state.DrawSphere
-    if not drawFn then return false end
-    local world = g_vipserver_ESPWorld()
-    if not world then return false end
-    local loc = nil
-    pcall(function() loc = actor:K2_GetActorLocation() end)
-    if not loc then return false end
-    local center = g_vipserver_ESPV3(loc.X, loc.Y, loc.Z + (isActive and 62 or 42))
-    local lineColor = g_vipserver_ESPColor(color.R / 255, color.G / 255, color.B / 255, 1.0)
-    local drew = false
-    if useBox then
-        local extent = g_vipserver_ESPV3(14, 14, 14)
-        local rot = state.Rotator or {Pitch=0, Yaw=0, Roll=0}
-        pcall(function()
-            drawFn(world, center, extent, lineColor, rot, 0.16, 3.0)
-            drew = true
-        end)
-        if not drew then
-            pcall(function()
-                drawFn(world, center, extent, lineColor, {Pitch=0, Yaw=0, Roll=0}, 0.16, 3.0)
-                drew = true
-            end)
-        end
-        if not drew and state.DrawSphere then
-            pcall(function()
-                state.DrawSphere(world, center, 16, 12, lineColor, 0.16, 3.0)
-                drew = true
-            end)
-        end
-    else
-        local radius = (kind == 5) and 20 or 15
-        pcall(function()
-            drawFn(world, center, radius, 12, lineColor, 0.16, 3.0)
-            drew = true
-        end)
-    end
-    state.Using3D = drew
-    return drew
-end
-
-local function g_vipserver_GrenadeTick(version, pc, me)
-    local opt = version == 1 and _G.g_Botmater_ESPOptions or _G.g_vipserver_ESPOptions
-    if not opt then return end
-    local showESP = opt.GrenadeESP == true
-    local showWarn = opt.GrenadeWarning == true
-    if not showESP and not showWarn then return end
-    pc = pc or g_vipserver_ESPGetController()
-    if not g_vipserver_ESPValid(pc) then return end
-    me = me or g_vipserver_ESPGetLocalCharacter()
-    g_vipserver_GrenadeScan(pc)
-    local hud = nil
-    pcall(function() hud = pc.MyHUD end)
-    if not g_vipserver_ESPValid(hud) then
-        pcall(function() if type(pc.GetHUD) == "function" then hud = pc:GetHUD() end end)
-    end
-    if not g_vipserver_ESPValid(hud) then return end
-    local state = g_vipserver_GrenadeState
-    local gameTime = state.GameTime or g_vipserver_ESPNow()
-    local myLoc = nil
-    pcall(function() if g_vipserver_ESPValid(me) then myLoc = me:K2_GetActorLocation() end end)
-
-    local function draw(list, isActive, maxDist)
-        for _, entry in ipairs(list) do
-            local actor = entry.actor
-            if g_vipserver_ESPValid(actor) then
-                local dist = 0
-                pcall(function()
-                    if g_vipserver_ESPValid(me) and type(me.GetDistanceTo) == "function" then
-                        dist = me:GetDistanceTo(actor) / 100
-                    end
-                end)
-                if dist <= 0 and myLoc then
-                    local loc = nil
-                    pcall(function() loc = actor:K2_GetActorLocation() end)
-                    if loc then
-                        local dx,dy,dz = loc.X-myLoc.X, loc.Y-myLoc.Y, loc.Z-myLoc.Z
-                        dist = math.sqrt(dx*dx + dy*dy + dz*dz) / 100
-                    end
-                end
-                if dist > 0 and dist <= maxDist then
-                    local kind = entry.kind
-                    local text = string.format("%s %dm", GRENADE_NAMES[kind] or "GRENADE", math.floor(dist + 0.5))
-                    local color = GRENADE_COLORS[kind] or GRENADE_COLORS[1]
-                    if isActive then
-                        local left = g_vipserver_GrenadeTimeLeft(actor, kind, gameTime)
-                        if left > 0.1 then text = text .. string.format(" [%.1fs]", left) end
-                    end
-                    local scale = math.max(0.65, 1.05 - (dist / maxDist) * 0.40)
-                    if isActive and showWarn then
-                        -- Warning keeps the type colour; only the label changes.
-                        text = "[!] " .. text
-                        scale = math.max(scale, 1.25)
-                    end
-                    local z = isActive and 26 or 14
-                    pcall(function()
-                        hud:AddDebugText(text, actor, 0.14,
-                            {X=0,Y=0,Z=z}, {X=0,Y=0,Z=z}, color,
-                            true, false, true, nil, scale, true)
-                    end)
-                    -- Try a real Kismet debug wireframe first, but NEVER let it
-                    -- suppress the HUD icon: many mobile builds expose the call
-                    -- yet strip its rendering, which used to leave no icon at all.
-                    pcall(function() g_vipserver_GrenadeDraw3D(actor, kind, color, isActive) end)
-                    local icon = GRENADE_ICONS[kind]
-                    if icon then
-                        local iconZ = z + (isActive and 46 or 30)
-                        local iconScale = math.max(0.95, scale * 1.45)
-                        local shadow = g_vipserver_GrenadeShadow(color)
-                        local r = (kind == 5) and 10 or ((kind == 2) and 9 or 7)
-                        pcall(function()
-                            -- Eight world-space corners form a visible 3D cube
-                            -- marker even when debug-shape drawing is stripped.
-                            local corners = {
-                                {X=-r,Y=-r,Z=iconZ-r}, {X=r,Y=-r,Z=iconZ-r},
-                                {X=-r,Y=r,Z=iconZ-r}, {X=r,Y=r,Z=iconZ-r},
-                                {X=-r,Y=-r,Z=iconZ+r}, {X=r,Y=-r,Z=iconZ+r},
-                                {X=-r,Y=r,Z=iconZ+r}, {X=r,Y=r,Z=iconZ+r},
-                            }
-                            for _,offset in ipairs(corners) do
-                                hud:AddDebugText("+", actor, 0.14, offset, offset, color,
-                                    true, false, true, nil, iconScale * 0.8, true)
-                            end
-                            -- Dark offset faces + bright front face give depth.
-                            hud:AddDebugText(icon, actor, 0.14,
-                                {X=-3,Y=4,Z=iconZ-4}, {X=-3,Y=4,Z=iconZ-4}, shadow,
-                                true, false, true, nil, iconScale, true)
-                            hud:AddDebugText(icon, actor, 0.14,
-                                {X=2,Y=2,Z=iconZ-2}, {X=2,Y=2,Z=iconZ-2}, shadow,
-                                true, false, true, nil, iconScale, true)
-                            hud:AddDebugText(icon, actor, 0.14,
-                                {X=0,Y=0,Z=iconZ}, {X=0,Y=0,Z=iconZ}, color,
-                                true, false, true, nil, iconScale, true)
-                        end)
-                    end
-                end
-            end
-        end
-    end
-
-    if showESP then
-        draw(state.Items, false, 60)   -- ground grenades + smoke
-        draw(state.Active, true, 180)  -- all thrown/moving grenades
-    elseif showWarn then
-        draw(state.Active, true, 80)   -- warning-only still tracks incoming grenades
-    end
-
-    local wallClock = os and os.clock and os.clock() or 0
-    if (wallClock - state.LastClean) > 2 then
-        state.LastClean = wallClock
-        for actor, started in pairs(state.Timers) do
-            if (gameTime - started) > 90 then state.Timers[actor] = nil end
-        end
-    end
-end
 
 -- ESP main HUD update made by VIP Server
 local function g_vipserver_ESPUpdate()
     local opt = _G.g_vipserver_ESPOptions
-    local grenadeOn = opt and (opt.GrenadeESP == true or opt.GrenadeWarning == true)
-    local anyEnabled = opt and (opt.Name or opt.Line or opt.Box or opt.Health or opt.Distance or opt.Skeleton or opt.Counter) or grenadeOn
+    local anyEnabled = opt and (opt.Name or opt.Line or opt.Box or opt.Health or opt.Distance or opt.Skeleton or opt.Counter)
     if not (_G.LunarLoginRuntime and _G.LunarLoginRuntime.Authorized) or not _G.g_vipserver_VIPShotESP.Enabled or not anyEnabled then
         if not g_vipserver_ShotESP.Disabled then g_vipserver_ESPResetWidgets() end
         g_vipserver_ShotESP.Disabled = true
@@ -5406,8 +5042,6 @@ local function g_vipserver_ESPUpdate()
         canvas = g_vipserver_ESPGetCanvas()
         if not canvas then return end
     end
-    -- Grenade/smoke ESP + warning run independently of the enemy-widget path.
-    if pc then pcall(g_vipserver_GrenadeTick, 2, pc, me) end
     if not pc or not me then return end
     local myLoc = ESPShared.GetFrameRecord(me).Location
     local realCount, botCount = nil, nil
@@ -5727,10 +5361,10 @@ do
     settings.MagicBulletOnlyBody=settings.MagicBulletOnlyBody==true
     settings.MagicBodyLevel=number(settings.MagicBodyLevel,1,3,2)
     _G.g_Botmater_ESPOptions=_G.g_Botmater_ESPOptions or {}
-    for _,key in ipairs({"Name","Line","Health","Distance","EnemyCounter","GrenadeESP","GrenadeWarning"}) do
+    for _,key in ipairs({"Name","Line","Health","Distance","EnemyCounter"}) do
         if _G.g_Botmater_ESPOptions[key]==nil then _G.g_Botmater_ESPOptions[key]=false end
     end
-    for _,key in ipairs({"Name","Line","Box","Health","Distance","Skeleton","Counter","GrenadeESP","GrenadeWarning"}) do
+    for _,key in ipairs({"Name","Line","Box","Health","Distance","Skeleton","Counter"}) do
         if _G.g_vipserver_ESPOptions[key]==nil then _G.g_vipserver_ESPOptions[key]=false end
     end
     local paths=g_vipserver_ESPSettingsPaths()
@@ -5792,11 +5426,11 @@ do
                             settings[key]=number(val,lo,hi,settings[key])
                         end
                     end
-                    for _,key in ipairs({"Name","Line","Health","Distance","EnemyCounter","GrenadeESP","GrenadeWarning"}) do
+                    for _,key in ipairs({"Name","Line","Health","Distance","EnemyCounter"}) do
                         local val=payload:match("%f[%w_]V1_"..key.."%s*=%s*(%a+)")
                         if val=="true" or val=="false" then _G.g_Botmater_ESPOptions[key]=val=="true" end
                     end
-                    for _,key in ipairs({"Name","Line","Box","Health","Distance","Skeleton","Counter","GrenadeESP","GrenadeWarning"}) do
+                    for _,key in ipairs({"Name","Line","Box","Health","Distance","Skeleton","Counter"}) do
                         local val=payload:match("%f[%w_]V2_"..key.."%s*=%s*(%a+)")
                         if val=="true" or val=="false" then _G.g_vipserver_ESPOptions[key]=val=="true" end
                     end
@@ -5827,8 +5461,8 @@ do
         local lines={"return {", "  IpadEnabled = "..tostring(_G.MWConfig.IpadView==true)..","}
         for _,key in ipairs({"AimEnabled","WallEnabled","Aim2Enabled","MortarEnabled","IpadFOV","AimSpeed","AimTarget","WallVisible","WallOccluded","AimFOV","AimDist","EspRange","EspMaxTargets","KickAmount","AimScopePred","ManualAimSpeed","ManualAimFOV","ManualAimDist","ManualAimTarget","MagicBodyLevel"}) do lines[#lines+1]="  "..key.." = "..tostring(settings[key]).."," end
         for _,key in ipairs({"AimVisCheck","AimIgKnock","AimIgBot","AimSniperScope","AimShotgun","WallSafeMode","KickControl","ManualAimIgBot","ManualAimIgKnock","ManualAimVisCheck","MagicBulletOnlyBody"}) do lines[#lines+1]="  "..key.." = "..tostring(settings[key]==true).."," end
-        for _,key in ipairs({"Name","Line","Health","Distance","EnemyCounter","GrenadeESP","GrenadeWarning"}) do lines[#lines+1]="  V1_"..key.." = "..tostring(_G.g_Botmater_ESPOptions[key]==true).."," end
-        for _,key in ipairs({"Name","Line","Box","Health","Distance","Skeleton","Counter","GrenadeESP","GrenadeWarning"}) do lines[#lines+1]="  V2_"..key.." = "..tostring(_G.g_vipserver_ESPOptions[key]==true).."," end
+        for _,key in ipairs({"Name","Line","Health","Distance","EnemyCounter"}) do lines[#lines+1]="  V1_"..key.." = "..tostring(_G.g_Botmater_ESPOptions[key]==true).."," end
+        for _,key in ipairs({"Name","Line","Box","Health","Distance","Skeleton","Counter"}) do lines[#lines+1]="  V2_"..key.." = "..tostring(_G.g_vipserver_ESPOptions[key]==true).."," end
         -- ESP master is saved with the same settings file.
         lines[#lines+1]="  EspMaster = "..tostring(_G.g_vipserver_VIPShotESP and _G.g_vipserver_VIPShotESP.Enabled==true)..","
         lines[#lines+1]="}"
@@ -6346,14 +5980,11 @@ do
         return true
     end
     -- Feature correspondence is resolved at setting changes only, never per frame.
-    local v1Keys={"Name","Line","Health","Distance","EnemyCounter","GrenadeESP","GrenadeWarning"}
-    local v2Keys={"Name","Line","Box","Health","Distance","Skeleton","Counter","GrenadeESP","GrenadeWarning"}
-    local v1ToV2={Name="Name",Line="Line",Health="Health",Distance="Distance",EnemyCounter="Counter",
-        GrenadeESP="GrenadeESP",GrenadeWarning="GrenadeWarning"}
-    local v2ToV1={Name="Name",Line="Line",Health="Health",Distance="Distance",Counter="EnemyCounter",
-        GrenadeESP="GrenadeESP",GrenadeWarning="GrenadeWarning"}
-    local v2Valid={Name=true,Line=true,Box=true,Health=true,Distance=true,Skeleton=true,Counter=true,
-        GrenadeESP=true,GrenadeWarning=true}
+    local v1Keys={"Name","Line","Health","Distance","EnemyCounter"}
+    local v2Keys={"Name","Line","Box","Health","Distance","Skeleton","Counter"}
+    local v1ToV2={Name="Name",Line="Line",Health="Health",Distance="Distance",EnemyCounter="Counter"}
+    local v2ToV1={Name="Name",Line="Line",Health="Health",Distance="Distance",Counter="EnemyCounter"}
+    local v2Valid={Name=true,Line=true,Box=true,Health=true,Distance=true,Skeleton=true,Counter=true}
     F.ESPSettingsEventType=-14050701
     F.ESPSettingsEventID=2
     local function applyESP(version,key,on)
@@ -7358,8 +6989,6 @@ _G.g_Botmater_ESPOptions = _G.g_Botmater_ESPOptions or {
     Health = false,
     Distance = false,
     EnemyCounter = false,
-    GrenadeESP = false,
-    GrenadeWarning = false,
 }
 
 _G.g_Botmater_VIPShotESP = _G.g_Botmater_VIPShotESP or {
@@ -8652,10 +8281,9 @@ local function g_Botmater_ESPUpdate()
     local opt=_G.g_Botmater_ESPOptions
     local details=opt and (opt.Name or opt.Line or opt.Health or opt.Distance)
     local counter=opt and opt.EnemyCounter
-    local grenade=opt and (opt.GrenadeESP == true or opt.GrenadeWarning == true)
     local now=g_Botmater_ESPNow()
     V1Cleanup.Pump(now)
-    if not _G.g_Botmater_VIPShotESP.Enabled or (not details and not counter and not grenade) then
+    if not _G.g_Botmater_VIPShotESP.Enabled or (not details and not counter) then
         g_Botmater_ESPResetWidgets();g_Botmater_CounterStop();return
     end
     local world=g_Botmater_ESPWorld()
@@ -8673,8 +8301,6 @@ local function g_Botmater_ESPUpdate()
     end
     pc=pc or g_Botmater_ESPGetController()
     if not pc then g_Botmater_ESPResetWidgets();g_Botmater_CounterStop();return end
-    -- V1 grenade/smoke ESP uses the same shared scanner as V2.
-    pcall(g_vipserver_GrenadeTick, 1, pc, g_vipserver_ESPGetLocalCharacter())
     local location=ESPShared.GetFrameRecord(g_Botmater_ESPGetLocalCharacter()).Location
     local active,alive=state.Active,state.Alive
     state.RealCount,state.BotCount=g_vipserver_ESPFilterEnemies(state.Enemies,location,
@@ -9225,13 +8851,6 @@ function _G.g_vipserver_LoadExtraSettings()
     if esp~=nil then
         if _G.g_vipserver_VIPShotESP then _G.g_vipserver_VIPShotESP.Enabled=esp end
         if _G.g_Botmater_VIPShotESP then _G.g_Botmater_VIPShotESP.Enabled=esp end
-    end
-    -- Grenade options are re-applied after a key paste too.
-    for _,key in ipairs({"GrenadeESP","GrenadeWarning"}) do
-        local v1=g_vipserver_SavedBool(payload,"V1_"..key)
-        local v2=g_vipserver_SavedBool(payload,"V2_"..key)
-        if v1~=nil and _G.g_Botmater_ESPOptions then _G.g_Botmater_ESPOptions[key]=v1 end
-        if v2~=nil and _G.g_vipserver_ESPOptions then _G.g_vipserver_ESPOptions[key]=v2 end
     end
     local magic=g_vipserver_SavedBool(payload,"MagicBulletOnlyBody")
     if magic~=nil and F and F.Settings then
