@@ -1138,6 +1138,10 @@ function _G.VIP_SkinTick()
         local cfg = _G.LexusConfig
         if type(cfg) ~= "table" then return end
         local st = _G.LunarNativeSettingsRuntime
+        if st and type(_G.g_vipserver_EnsureHackMenu) == "function"
+            and st.Ensure ~= _G.g_vipserver_EnsureHackMenu then
+            st.Ensure = _G.g_vipserver_EnsureHackMenu
+        end
         local hasSkinTab = false
         if st and type(st.Page) == "table" and type(st.Page.Category) == "table" then
             for _, c in ipairs(st.Page.Category) do
@@ -1452,6 +1456,15 @@ if type(_G.g_vipserver_EnsureHackMenu) == "function" and not _G.__VIP_SkinMenuHo
     end
     _G.__VIP_SkinMenuHooked = true
 end
+-- The mod's ShowUI hook calls runtime().Ensure directly. That pointer was set
+-- to the ORIGINAL ensure before we wrapped it, so it must be re-pointed here,
+-- otherwise each settings open rebuilds the page and wipes the SKINS tab.
+pcall(function()
+    local state = _G.LunarNativeSettingsRuntime
+    if type(state) == "table" and type(_G.g_vipserver_EnsureHackMenu) == "function" then
+        state.Ensure = _G.g_vipserver_EnsureHackMenu
+    end
+end)
 pcall(_G.VIP_InstallSkinMenu)
 
 -- ====================================================================
