@@ -1,4 +1,4 @@
--- Supplied hack feature implementation follows in its own scope.
+-- Supplied hack feature implementation follows in its own scope. ZakPubgSkin
 local function startBaselineHacks()
 local GameplayData=require("GameLua.GameCore.Data.GameplayData")
 local EPawnState=import("EPawnState")
@@ -505,47 +505,107 @@ for k,v in pairs(g_vipserver_ESPOptionDefaults) do
     if _G.g_vipserver_ESPOptions[k] == nil then _G.g_vipserver_ESPOptions[k] = v end
 end
 local g_vipserver_ESPSettingsFile = "VIP_SERVER_UMG_ESP_settings.lua"
+local function g_vipserver_ESPNormalizeSettingsPath(path)
+    if type(path) ~= "string" then return nil end
+    -- Android builds often hand out a double slash here; normalize before
+    -- reading/writing so the same file is addressed consistently.
+    return (path:gsub("^//storage/", "/storage/"))
+end
 local function g_vipserver_ESPSettingsPaths()
-    local paths = {
-        "//storage/emulated/0/Android/data/com.tencent.ig/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
-        "//storage/emulated/0/Android/data/com.vng.pubgmobile/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
-        "//storage/emulated/0/Android/data/com.pubg.krmobile/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
-        "//storage/emulated/0/Android/data/com.rekoo.pubgm/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
-        "//storage/emulated/0/Android/data/com.pubg.imobile/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
-        "Documents/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
-        "ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile,
-        g_vipserver_ESPSettingsFile
-    }
+    local paths, seen = {}, {}
+    local function add(path)
+        path = g_vipserver_ESPNormalizeSettingsPath(path)
+        if path and path ~= "" and not seen[path] then
+            seen[path] = true
+            paths[#paths + 1] = path
+        end
+    end
+    -- BGMI first, then every supported PUBG package. Keeping every real
+    -- SaveGames location means a failed write on one build falls through to
+    -- the next writable location instead of losing the settings.
+    local root = "/storage/emulated/0/"
+    local suffix = "files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile
+    for _, pkg in ipairs({"com.pubg.imobile","com.ponos.bgmi","com.tencent.ig","com.tencent.iglite","com.vng.pubgmobile","com.pubg.krmobile","com.rekoo.pubgm"}) do
+        add(root.."Android/data/"..pkg.."/"..suffix)
+    end
+    -- Older relative paths are kept last for compatibility.
+    add("Documents/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile)
+    add("ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile)
+    add(g_vipserver_ESPSettingsFile)
     local home=nil
     pcall(function() if os and os.getenv then home=os.getenv("HOME") end end)
     if type(home)=="string" and home~="" then
-        table.insert(paths,1,home.."/Documents/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile)
+        add(home.."/Documents/ShadowTrackerExtra/Saved/SaveGames/"..g_vipserver_ESPSettingsFile)
     end
+    -- Last-resort user-visible locations (only used if no SaveGames path
+    -- accepts writes on the device).
+    add(root.."Download/"..g_vipserver_ESPSettingsFile)
+    add(root.."Documents/"..g_vipserver_ESPSettingsFile)
+    add(root..g_vipserver_ESPSettingsFile)
     return paths
 end
+local function g_vipserver_ESPPayloadValid(text)
+    return type(text) == "string" and text:match("^%s*return%s*{") ~= nil and text:match("}%s*$") ~= nil
+end
+local function g_vipserver_ESPReadText(path)
+    if type(path) ~= "string" or not (io and type(io.open) == "function") then return nil end
+    local ok, file = pcall(io.open, path, "r")
+    if not ok or not file then return nil end
+    local rok, text = pcall(function() return file:read("*a") end)
+    pcall(function() file:close() end)
+    if rok and type(text) == "string" and text ~= "" then return text end
+    return nil
+end
+-- Reads a settings file, falling back to its .bak copy if the main file is
+-- empty/corrupt/partially written. Returns text and the main (base) path.
+local function g_vipserver_ESPReadSettingsPayload(base, strict)
+    if type(base) ~= "string" then return nil end
+    for _, candidate in ipairs({base, base..".bak"}) do
+        local text = g_vipserver_ESPReadText(candidate)
+        if text and (not strict or g_vipserver_ESPPayloadValid(text)) then
+            return text, base
+        end
+    end
+end
 -- Replace the SaveGames file only after write/flush/close succeed where Lua
--- exposes rename. A failed temporary write keeps the last saved file intact.
-local function g_vipserver_ESPWriteSettings(path,payload)
-    local atomic=os and type(os.rename)=="function"
-    local target=atomic and path..".tmp" or path
+-- exposes rename. If atomic rename is unavailable/broken on a game build,
+-- fall back to a direct write instead of dropping the save completely.
+local function g_vipserver_ESPWriteFileRaw(target,payload)
     local opened,file=pcall(io.open,target,"w")
     if not opened or not file then return false,"Open failed: "..target end
     local closed=false
     local ok,err=pcall(function()
         local result,reason=file:write(payload)
-        assert(result,reason or "Settings write failed")
-        if file.flush then local flushed,why=file:flush();assert(flushed,why or "Settings flush failed") end
-        local result,reason=file:close();closed=true
-        assert(result,reason or "Settings close failed")
+        if result==nil and reason then error(reason or "Settings write failed") end
+        if file.flush then
+            local flushed,why=file:flush()
+            if flushed==nil and why then error(why or "Settings flush failed") end
+        end
+        local result2,reason2=file:close();closed=true
+        if result2==nil and reason2 then error(reason2 or "Settings close failed") end
     end)
     if not closed then pcall(function() file:close() end) end
-    if ok and atomic then
-        local called,result,reason=pcall(os.rename,target,path)
-        ok=called and result~=nil and result~=false
-        err=ok and nil or (reason or result or "Settings rename failed")
+    if not ok then return false,"Settings write failed: "..tostring(err) end
+    return true
+end
+local function g_vipserver_ESPWriteSettings(path,payload)
+    local atomic=os and type(os.rename)=="function"
+    if atomic then
+        local tmp=path..".tmp"
+        local wrote,werr=g_vipserver_ESPWriteFileRaw(tmp,payload)
+        if wrote then
+            local called,result,reason=pcall(os.rename,tmp,path)
+            local renamed=called and result~=nil and result~=false
+            if renamed then return true,nil,true end
+            werr=reason or result or "Settings rename failed"
+        end
+        if os.remove then pcall(os.remove,tmp) end
+        local direct,directErr=g_vipserver_ESPWriteFileRaw(path,payload)
+        if direct then return true,nil,false end
+        return false,tostring(directErr or werr),false
     end
-    if not ok and atomic and os.remove then pcall(os.remove,target) end
-    return ok,err,atomic
+    local ok,err=g_vipserver_ESPWriteFileRaw(path,payload)
+    return ok,err,false
 end
 
 local g_vipserver_ESPLoadedSettingsPath=nil
@@ -555,12 +615,8 @@ local function g_vipserver_ESPLoadSettings()
     local paths = g_vipserver_ESPSettingsPaths()
     local content=nil
     for _,path in ipairs(paths) do
-        local ok,f=pcall(io.open,path,"r")
-        if ok and f then
-            local rok,text=pcall(function() return f:read("*a") end)
-            pcall(function() f:close() end)
-            if rok and type(text)=="string" and text~="" then content=text;g_vipserver_ESPLoadedSettingsPath=path;break end
-        end
+        local text,base=g_vipserver_ESPReadSettingsPayload(path,false)
+        if text then content=text;g_vipserver_ESPLoadedSettingsPath=base;break end
     end
     if not content then return false end
     for k in pairs(g_vipserver_ESPOptionDefaults) do
@@ -578,7 +634,9 @@ local VIPLicenseConfig = {
     url = 'https://zakpubg.skin/connect', game = 'BGMI',
         -- Faster verification + resilient retries for weak/VPN networks.
         timeout = 18, retryCount = 3, retryDelay = 0.6, clockSkew = 120, expiryPath = nil,
-        manualExpiry = "2026-12-31 23:59:59", tamperTolerance = 5,
+        -- Each key's real expiry time and device usage come from the server
+        -- response. No hardcoded local expiry is applied to every key.
+        expiryTimezoneOffset = 5 * 3600, tamperTolerance = 5,
         secret = 'ZAKPUBGSKIN',
     }
 
@@ -693,8 +751,9 @@ local VIPLicenseCore = (function()
         local t=rawget(_G,SESSION_KEY)
         if type(t)=='table' and t.authorized==true and t.scope==licenseScope then return t end
     end
-    local function saveSession(expiresAt)
-        _G[SESSION_KEY]={authorized=true,expiresAt=expiresAt,scope=licenseScope}
+    local function saveSession(expiresAt, devicesUsed, devicesMax, keyHash)
+        _G[SESSION_KEY]={authorized=true,expiresAt=expiresAt,devicesUsed=devicesUsed,
+            devicesMax=devicesMax,keyHash=keyHash,scope=licenseScope}
     end
     local function clearSession() _G[SESSION_KEY]=nil end
 
@@ -750,7 +809,7 @@ local VIPLicenseCore = (function()
         licenseScope=P.md5(cfg.url.."\0"..cfg.game.."\0"..cfg.secret)
         local phase, message = 'locked', 'Paste your key to continue.'
         local allowed, pending, generation = false, nil, 0
-        local expiresAt
+        local expiresAt, devicesUsed, devicesMax, leaseKeyHash
         local lastRequestLatencyMs, lastResponseTime, lastResponseWorld
         local startFn, stopFn, payloadStarted, restartRequired
         local localExpiry = deps.localExpiry
@@ -758,6 +817,8 @@ local VIPLicenseCore = (function()
             local stored = loadSession()
             if stored then
                 allowed = true; expiresAt = stored.expiresAt
+                devicesUsed, devicesMax = stored.devicesUsed, stored.devicesMax
+                leaseKeyHash = stored.keyHash
                 phase, message = 'active', 'Session restored'
             end
         end
@@ -770,6 +831,336 @@ local VIPLicenseCore = (function()
             local ok, n, w = pcall(deps.clock)
             if ok and finite(n) and n >= 0 and w ~= nil then return n, w end
         end
+        local function trim(value)
+            if type(value) ~= 'string' then return '' end
+            return value:match('^%s*(.-)%s*$') or ''
+        end
+        local function normKey(key)
+            local s = tostring(key):lower():gsub('[^%w]+', '_')
+            return (s:gsub('^_+', ''):gsub('_+$', ''))
+        end
+        local function daysInMonth(y, m)
+            local leap = (y % 4 == 0 and (y % 100 ~= 0 or y % 400 == 0))
+            local months = {31, leap and 29 or 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+            return months[m]
+        end
+        local function daysFromCivil(y, m, d)
+            if m <= 2 then y = y - 1 end
+            local era = math.floor(y / 400)
+            local yoe = y - era * 400
+            local mp = (m + 9) % 12
+            local doy = math.floor((153 * mp + 2) / 5) + d - 1
+            local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+            return era * 146097 + doe - 719468
+        end
+        local function parseDateString(text, defaultOffset)
+            local s = trim(text)
+            if s == '' then return nil end
+            s = s:gsub(',', ' ')
+            local y, m, d, tail = s:match('^(%d%d%d%d)[%-/](%d%d?)[%-/](%d%d?)(.*)$')
+            if y then
+                y, m, d = tonumber(y), tonumber(m), tonumber(d)
+            else
+                local dd, mm, yy, tt = s:match('^(%d%d?)[%-/](%d%d?)[%-/](%d%d%d%d)(.*)$')
+                if not dd then return nil end
+                d, m, y, tail = tonumber(dd), tonumber(mm), tonumber(yy), tt
+            end
+            tail = trim(tail or '')
+            local h, mi, sec, tzOffset = 0, 0, 0, nil
+            if tail ~= '' then
+                local tp = tail:match('^[Tt]%s*(.+)$') or tail:match('^(%d%d?:%d%d.*)$')
+                if not tp then return nil end
+                tail = tp
+                local hh, m2, s2, rest = tail:match('^(%d%d?):(%d%d):(%d%d)(.*)$')
+                if not hh then
+                    hh, m2, rest = tail:match('^(%d%d?):(%d%d)(.*)$')
+                    s2 = ''
+                end
+                if not hh then return nil end
+                h, mi, sec = tonumber(hh), tonumber(m2), tonumber(s2) or 0
+                rest = trim(rest or ''):gsub('%s+', ''):gsub('^%.%d+', '')
+                if rest ~= '' then
+                    local z = rest:upper()
+                    if z == 'Z' or z == 'UTC' or z == 'GMT' or z == 'UTC+0' or z == 'GMT+0' then
+                        tzOffset = 0
+                    else
+                        local sign, oh, om = z:match('^([%+%-])(%d%d?):?(%d%d?)$')
+                        if sign then
+                            local off = tonumber(oh) * 3600 + (tonumber(om) or 0) * 60
+                            if sign == '-' then off = -off end
+                            tzOffset = off
+                        end
+                    end
+                end
+            end
+            if not y or y < 1970 or y > 9999 or m < 1 or m > 12 then return nil end
+            local dim = daysInMonth(y, m)
+            if d < 1 or d > dim or h > 23 or mi > 59 or sec > 59 then return nil end
+            local offset = tzOffset
+            if offset == nil then offset = tonumber(defaultOffset) or (5 * 3600) end
+            return daysFromCivil(y, m, d) * 86400 + h * 3600 + mi * 60 + sec - offset
+        end
+        local function parseDurationString(text)
+            local s = trim(text):lower()
+            if s == '' then return nil end
+            local hh, mm, ss = s:match('^(%d+):(%d%d):(%d%d)$')
+            if hh then return tonumber(hh) * 3600 + tonumber(mm) * 60 + tonumber(ss) end
+            local total, found = 0, false
+            for num, unit in s:gmatch('(%d+%.?%d*)%s*([%a]+)') do
+                local n = tonumber(num)
+                if n then
+                    local u = unit:sub(1, 2)
+                    local mult = nil
+                    if u == 'mo' then mult = 30 * 86400
+                    elseif u:sub(1, 1) == 'y' then mult = 365 * 86400
+                    elseif u:sub(1, 1) == 'w' then mult = 7 * 86400
+                    elseif u:sub(1, 1) == 'd' then mult = 86400
+                    elseif u:sub(1, 1) == 'h' then mult = 3600
+                    elseif u:sub(1, 1) == 'm' then mult = 60
+                    elseif u:sub(1, 1) == 's' then mult = 1
+                    end
+                    if mult then total = total + n * mult; found = true end
+                end
+            end
+            if found then return total end
+            local n = tonumber(s)
+            if n and n > 0 then return n end
+            return nil
+        end
+        local function parseExpiryValue(value, isDurationAlias, serverNow, defaultOffset)
+            if type(value) == 'number' then
+                if not finite(value) or value <= 0 then return nil end
+                local n = value
+                if n >= 1e12 then n = n / 1000 end
+                if isDurationAlias then
+                    if serverNow and n <= 10 * 365 * 86400 then return math.floor(serverNow + n) end
+                    return nil
+                end
+                if n >= 946684800 and n <= 4102444800 then return math.floor(n) end
+                if serverNow and n <= 10 * 365 * 86400 then return math.floor(serverNow + n) end
+                return nil
+            end
+            if type(value) ~= 'string' then return nil end
+            local s = trim(value)
+            if s == '' then return nil end
+            if tonumber(s) then
+                return parseExpiryValue(tonumber(s), isDurationAlias, serverNow, defaultOffset)
+            end
+            local absolute = parseDateString(s, defaultOffset)
+            if absolute and absolute >= 946684800 and absolute <= 4102444800 then return absolute end
+            local duration = parseDurationString(s)
+            if duration and serverNow then return math.floor(serverNow + duration) end
+            return nil
+        end
+        local function parseCount(value)
+            if type(value) == 'number' then
+                if finite(value) and value >= 0 and value % 1 == 0 then return value end
+                return nil
+            end
+            if type(value) ~= 'string' then return nil end
+            local s = trim(value)
+            if s:match('^%d+$') then return tonumber(s) end
+            return nil
+        end
+        local function parseRatio(value)
+            if type(value) ~= 'string' then return nil, nil end
+            local a, b = trim(value):match('^%s*(%d+)%s*/%s*(%d+)%s*$')
+            if a and b then return tonumber(a), tonumber(b) end
+            return nil, nil
+        end
+        local function aliasMap(list)
+            local out = {}
+            for i, name in ipairs(list) do if out[name] == nil then out[name] = i end end
+            return out
+        end
+        local EXPIRY_ALIASES = aliasMap({
+            'key_expiry', 'key_expires', 'key_expires_at', 'key_expiry_at', 'key_expiry_date',
+            'key_expiry_time', 'key_expire_date', 'key_expire_at', 'key_expiry_datetime',
+            'expires_at', 'expiry_at', 'expire_at', 'expires', 'expiry', 'expire',
+            'expiration', 'expiration_date', 'expiration_time', 'expiry_date', 'expiry_time',
+            'expire_date', 'expire_time', 'expired_at', 'expired_on', 'expiredate', 'expiredat',
+            'valid_until', 'valid_till', 'valid_to', 'valid_upto', 'valid_until_date',
+            'valid_till_date', 'valid_upto_date', 'validity_end', 'validity_date',
+            'end_date', 'end_time', 'end_at', 'end_timestamp', 'time_expire', 'time_expiry',
+            'plan_expiry', 'plan_expires_at', 'subscription_expiry', 'subscription_expires_at',
+            'license_expiry', 'license_expires_at', 'expiry_timestamp', 'expires_timestamp',
+            'exp_date', 'exp_time', 'expiration_timestamp', 'expiry_datetime', 'expires_datetime',
+            'expires_on', 'expired_time', 'expiry_datetime_utc', 'validity', 'valid_for',
+        })
+        local DURATION_ALIASES = aliasMap({
+            'remaining', 'remaining_seconds', 'remaining_time', 'remaining_sec', 'remaining_duration',
+            'time_left', 'timeleft', 'time_remaining', 'seconds_left', 'left_seconds', 'left_time',
+            'duration', 'duration_seconds', 'validity_days', 'valid_days', 'days_left',
+            'remaining_days', 'days_remaining', 'expires_in', 'expire_in', 'expiry_remaining',
+            'key_remaining', 'key_time_left', 'key_duration', 'lifetime',
+        })
+        local USED_DEVICE_ALIASES = aliasMap({
+            'devices_used', 'used_devices', 'device_used', 'used_device', 'devices_used_count',
+            'device_count', 'devices_count', 'active_devices', 'active_device',
+            'registered_devices', 'registered_device', 'connected_devices', 'current_devices',
+            'bind_devices', 'bound_devices', 'authorized_devices', 'logged_devices',
+            'device_total', 'devices_active', 'device_used_count', 'used_slots',
+            'used_slots_count', 'devices_registered', 'devices_bound', 'used_device_count',
+            'usage_count', 'device_usage_count', 'devices', 'device',
+        })
+        local MAX_DEVICE_ALIASES = aliasMap({
+            'max_devices', 'device_limit', 'devices_limit', 'max_device', 'device_max',
+            'max_devices_allowed', 'allowed_devices', 'device_slots', 'max_slots',
+            'device_quota', 'device_capacity', 'limit_devices', 'max_device_count',
+            'device_count_max', 'max_device_limit', 'max_devices_count', 'total_slots',
+            'device_limit_count', 'devices_capacity', 'device_max_count', 'max_allowed_devices',
+            'max_devices_limit', 'total_devices_allowed', 'allowed_device_count',
+        })
+        local function parseServerLease(result, serverNow)
+            local defaultOffset = tonumber(cfg.expiryTimezoneOffset) or (5 * 3600)
+            local expiryCandidates, dateFallback = {}, {}
+            local usedCandidates, maxCandidates = {}, {}
+            local visited, nodeCount = {}, 0
+            local function addExpiry(prio, value, isDuration)
+                local e = parseExpiryValue(value, isDuration, serverNow, defaultOffset)
+                if e and e >= 946684800 and e <= 4102444800 then
+                    expiryCandidates[#expiryCandidates + 1] = {prio = prio, value = e}
+                end
+            end
+            local function addUsed(prio, value)
+                local n = parseCount(value)
+                if n and n >= 0 then usedCandidates[#usedCandidates + 1] = {prio = prio, value = n} end
+            end
+            local function addMax(prio, value)
+                local n = parseCount(value)
+                if n and n >= 0 then maxCandidates[#maxCandidates + 1] = {prio = prio, value = n} end
+            end
+            local function inspectDeviceContainer(tbl)
+                if type(tbl) ~= 'table' then return end
+                local arrayCount, scalarCount = 0, 0
+                for k, v in pairs(tbl) do
+                    if type(k) == 'number' then
+                        if type(v) == 'string' or type(v) == 'number' then arrayCount = arrayCount + 1 end
+                    elseif type(v) ~= 'table' then
+                        local nk = normKey(k)
+                        local ratioUsed, ratioMax = parseRatio(v)
+                        if ratioUsed then addUsed(12, ratioUsed) end
+                        if ratioMax then addMax(12, ratioMax) end
+                        local num = parseCount(v)
+                        if num then
+                            scalarCount = scalarCount + 1
+                            if USED_DEVICE_ALIASES[nk] or nk == 'used' or nk == 'active'
+                                or nk == 'current' or nk == 'count' or nk == 'registered'
+                                or nk == 'bound' or nk == 'connected' then
+                                addUsed(12, num)
+                            end
+                            if MAX_DEVICE_ALIASES[nk] or nk == 'max' or nk == 'limit'
+                                or nk == 'allowed' or nk == 'capacity' or nk == 'quota'
+                                or nk == 'total' or nk == 'slots' then
+                                addMax(12, num)
+                            end
+                        end
+                    end
+                end
+                if arrayCount > 0 then addUsed(18, arrayCount)
+                elseif scalarCount > 1 and #usedCandidates == 0 and #maxCandidates == 0 then
+                    -- Unknown map shape; let the recursive scalar pass handle it.
+                end
+            end
+            local function inspectScalar(keyNorm, parentNorm, value)
+                local durPrio = DURATION_ALIASES[keyNorm]
+                local expPrio = EXPIRY_ALIASES[keyNorm]
+                local isDuration = durPrio ~= nil
+                    or keyNorm:find('remaining', 1, true) ~= nil
+                    or keyNorm:find('time_left', 1, true) ~= nil
+                    or keyNorm:find('timeleft', 1, true) ~= nil
+                    or keyNorm:find('days_left', 1, true) ~= nil
+                    or keyNorm:find('left_days', 1, true) ~= nil
+                    or (keyNorm:find('left', 1, true) ~= nil and (keyNorm:find('time', 1, true)
+                        or keyNorm:find('day', 1, true) or keyNorm:find('hour', 1, true)
+                        or keyNorm:find('sec', 1, true)))
+                local isExpiry = expPrio ~= nil
+                    or keyNorm:find('expir', 1, true) ~= nil
+                    or keyNorm:find('valid_until', 1, true) ~= nil
+                    or keyNorm:find('valid_till', 1, true) ~= nil
+                    or keyNorm:find('valid_to', 1, true) ~= nil
+                    or keyNorm:find('valid_upto', 1, true) ~= nil
+                    or keyNorm:find('validity', 1, true) ~= nil
+                if isDuration then
+                    addExpiry(durPrio or 75, value, true)
+                elseif isExpiry then
+                    addExpiry(expPrio or 80, value, false)
+                end
+                local contextDevice = keyNorm:find('device', 1, true) ~= nil
+                    or parentNorm:find('device', 1, true) ~= nil
+                    or keyNorm == 'slot' or keyNorm == 'slots'
+                    or parentNorm == 'slot' or parentNorm == 'slots'
+                local ratioUsed, ratioMax = parseRatio(value)
+                if ratioUsed and (contextDevice or keyNorm == 'usage' or parentNorm == 'usage'
+                    or keyNorm:find('device', 1, true) or parentNorm:find('device', 1, true)) then
+                    addUsed(8, ratioUsed)
+                    addMax(8, ratioMax)
+                end
+                local usedPrio = USED_DEVICE_ALIASES[keyNorm]
+                local maxPrio = MAX_DEVICE_ALIASES[keyNorm]
+                if not usedPrio and contextDevice then
+                    if keyNorm == 'used' or keyNorm == 'active' or keyNorm == 'current'
+                        or keyNorm == 'count' or keyNorm == 'total' or keyNorm == 'registered'
+                        or keyNorm == 'bound' or keyNorm == 'connected' then
+                        usedPrio = 90
+                    end
+                end
+                if not maxPrio and contextDevice then
+                    if keyNorm == 'max' or keyNorm == 'limit' or keyNorm == 'allowed'
+                        or keyNorm == 'capacity' or keyNorm == 'quota' or keyNorm == 'total'
+                        or keyNorm == 'slots' then
+                        maxPrio = 90
+                    end
+                end
+                if usedPrio then addUsed(usedPrio, value) end
+                if maxPrio then addMax(maxPrio, value) end
+                if type(value) == 'string' and value:match('%d%d%d%d[%-/]%d%d?[%-/]%d%d?') then
+                    local suspicious = keyNorm:find('created', 1, true) or keyNorm:find('issued', 1, true)
+                        or keyNorm:find('start', 1, true) or keyNorm:find('register', 1, true)
+                        or keyNorm:find('login', 1, true) or keyNorm:find('rng', 1, true)
+                        or keyNorm:find('server', 1, true) or keyNorm:find('now', 1, true)
+                    if not suspicious then
+                        local e = parseDateString(value, defaultOffset)
+                        if e and e >= 946684800 and e <= 4102444800 then
+                            dateFallback[#dateFallback + 1] = {prio = 100, value = e}
+                        end
+                    end
+                end
+            end
+            local function walk(node, depth, parentNorm)
+                if type(node) ~= 'table' or depth > 5 or visited[node] then return end
+                visited[node] = true
+                nodeCount = nodeCount + 1
+                if nodeCount > 400 then return end
+                for k, v in pairs(node) do
+                    local isIndex = type(k) == 'number'
+                    local nk = normKey(k)
+                    if type(v) == 'table' then
+                        if depth < 5 then
+                            if not isIndex and (nk:find('device', 1, true) or nk == 'usage'
+                                or nk == 'slot' or nk == 'slots') then
+                                inspectDeviceContainer(v)
+                            end
+                            walk(v, depth + 1, isIndex and parentNorm or nk)
+                        end
+                    elseif not isIndex and (type(v) == 'string' or type(v) == 'number') then
+                        inspectScalar(nk, parentNorm, v)
+                    end
+                end
+            end
+            walk(result, 0, '')
+            local function pick(list)
+                local best = nil
+                for _, item in ipairs(list) do
+                    if not best or item.prio < best.prio then best = item end
+                end
+                return best and best.value or nil
+            end
+            local expiry = pick(expiryCandidates) or pick(dateFallback)
+            local used = pick(usedCandidates)
+            local max = pick(maxCandidates)
+            return {expiry = expiry, devicesUsed = used, devicesMax = max}
+        end
         local function notify(text, state)
             message, phase = text, state
             if type(deps.status) == 'function' then pcall(deps.status, text, state) end
@@ -781,9 +1172,13 @@ local VIPLicenseCore = (function()
                 if not ok or accepted == false then restartRequired = true end
             end
         end
+        local function clearLease()
+            expiresAt, devicesUsed, devicesMax, leaseKeyHash = nil, nil, nil, nil
+        end
         local function revoke(text, state)
             generation = generation + 1
-            allowed, pending, expiresAt = false, nil, nil
+            allowed, pending = false, nil
+            clearLease()
             lastRequestLatencyMs, lastResponseTime, lastResponseWorld = nil, nil, nil
             stopPayload()
             local localDenied = false
@@ -793,6 +1188,13 @@ local VIPLicenseCore = (function()
             end
             notify(restartRequired and not localDenied
                 and 'Restart required: payload cleanup failed.' or text, state or 'error')
+        end
+        local function expireSession()
+            generation = generation + 1
+            allowed, pending = false, nil
+            lastRequestLatencyMs, lastResponseTime, lastResponseWorld = nil, nil, nil
+            stopPayload()
+            notify('Key expired. Paste a new key.', 'expired')
         end
         local function startPayload()
             if payloadStarted or not startFn then return true end
@@ -938,10 +1340,14 @@ local VIPLicenseCore = (function()
                 elseif math.abs(wall - data.rng) > cfg.clockSkew then
                     revoke('Phone/server clock mismatch. Check automatic time.', 'error'); return
                 end
-                local expiry, validExpiry = configuredExpiry(result)
+                local cfgExpiry, validExpiry = configuredExpiry(result)
                 if not validExpiry then
                     revoke('Configured server expiry field is missing or invalid.', 'error'); return
                 end
+                local lease = parseServerLease(result, data.rng)
+                local expiry = lease.expiry or cfgExpiry
+                local used, max = lease.devicesUsed, lease.devicesMax
+                if used == nil and max ~= nil then used = 1 end
                 if expiry and expiry - data.rng - (current - pending.started) <= 0 then
                     revoke('Expired', 'denied'); return
                 end
@@ -951,14 +1357,45 @@ local VIPLicenseCore = (function()
                 lastResponseTime, lastResponseWorld = current, worldNow
                 pending = nil
                 allowed, expiresAt = true, expiry
-                saveSession(expiresAt)
+                devicesUsed, devicesMax = used, max
+                leaseKeyHash = P.md5(key)
+                saveSession(expiresAt, devicesUsed, devicesMax, leaseKeyHash)
                 if not startPayload() then return end
                 notify('Login successful.', 'active')
             end
             send()
             return true
         end
-        function A.Login(key) if allowed then return false end; return begin(key) end
+        function A.Login(key)
+            if restartRequired then return false end
+            -- Pasting a new key must immediately replace the old key's
+            -- expiry/device lease and cancel any in-flight request.
+            if allowed or pending or expiresAt ~= nil then
+                generation = generation + 1
+                if allowed then stopPayload() end
+                allowed, pending = false, nil
+                clearLease()
+                clearSession()
+                lastRequestLatencyMs, lastResponseTime, lastResponseWorld = nil, nil, nil
+            end
+            return begin(key)
+        end
+        function A.Restore(savedExpiresAt, used, max, key)
+            if not finite(savedExpiresAt) or savedExpiresAt < 0 then return false end
+            expiresAt = math.floor(savedExpiresAt)
+            if finite(used) and used >= 0 then devicesUsed = math.floor(used) end
+            if finite(max) and max >= 0 then devicesMax = math.floor(max) end
+            leaseKeyHash = type(key) == 'string' and #key > 0 and P.md5(key) or nil
+            local now = readClock()
+            if type(key) == 'string' and #key > 0 and now and now < expiresAt then
+                allowed = true; phase, message = 'active', 'Session restored'
+                saveSession(expiresAt, devicesUsed, devicesMax, leaseKeyHash)
+                return true
+            end
+            allowed = false; phase = 'expired'
+            message = 'Key expired. Paste a new key.'
+            return false
+        end
         function A.Tick()
             if not pending then return end
             local now, world = readClock()
@@ -975,14 +1412,38 @@ local VIPLicenseCore = (function()
             end
         end
         function A.IsAuthorized()
-            if allowed and not restartRequired then return true end
+            if allowed and not restartRequired then
+                if finite(expiresAt) then
+                    local now = readClock()
+                    if now and now >= expiresAt then
+                        expireSession()
+                        return false
+                    end
+                end
+                return true
+            end
             local stored = loadSession()
             if stored and not restartRequired then
-                allowed = true; expiresAt = stored.expiresAt; return true
+                if finite(stored.expiresAt) then
+                    local now = readClock()
+                    if now and now >= stored.expiresAt then
+                        clearSession()
+                        return false
+                    end
+                end
+                allowed = true; expiresAt = stored.expiresAt
+                devicesUsed, devicesMax = stored.devicesUsed, stored.devicesMax
+                leaseKeyHash = stored.keyHash
+                return true
             end
             return false
         end
-        function A.Logout() clearSession(); revoke('Expired: signed out.', 'locked') end
+        function A.Logout()
+            generation = generation + 1
+            if allowed then stopPayload() end
+            clearLease(); clearSession()
+            revoke('Expired: signed out.', 'locked')
+        end
         function A.FailClosed(text, requiresRestart)
             if requiresRestart == true then restartRequired = true end
             revoke(text or 'Online access unavailable.', 'error')
@@ -1004,7 +1465,14 @@ local VIPLicenseCore = (function()
             revoke('Offline script disconnected.', 'locked')
             startFn, stopFn = nil, nil
         end
-        function A.GetRemainingSeconds() return nil end
+        function A.GetRemainingSeconds()
+            if not A.IsAuthorized() then return nil end
+            local target = expiresAt or (localExpiry and localExpiry.GetExpiry()) or nil
+            if not finite(target) then return nil end
+            local now = readClock()
+            if not now then return nil end
+            return math.max(0, target - now)
+        end
         function A.GetState()
             local authorized = A.IsAuthorized()
             local sample, age
@@ -1014,10 +1482,17 @@ local VIPLicenseCore = (function()
                     sample, age = lastRequestLatencyMs, now - lastResponseTime
                 end
             end
+            -- Surface the configured local expiry even before a network login
+            -- completes, so the on-screen countdown has a real target.
+            local fixedExpiry = nil
+            if localExpiry then fixedExpiry = localExpiry.GetExpiry() end
             return {
                 phase = phase, message = message, authorized = authorized,
-                sessionAuthorized = authorized, expiresAt = expiresAt,
-                accessPolicy = "game_session", expiryCheckPolicy = "login_only",
+                sessionAuthorized = authorized, expiresAt = expiresAt or fixedExpiry,
+                keyExpiresAt = expiresAt, sessionExpiresAt = expiresAt, fixedExpiry = fixedExpiry,
+                expirySource = expiresAt and "server_key" or nil,
+                devicesUsed = devicesUsed, devicesMax = devicesMax, keyHash = leaseKeyHash,
+                accessPolicy = "game_session", expiryCheckPolicy = "live_key_expiry",
                 periodicRecheck = false, pending = pending ~= nil,
                 linked = startFn ~= nil, restartRequired = restartRequired == true,
                 lastRequestLatencyMs = sample, lastRequestLatencyAgeSeconds = age,
@@ -1039,7 +1514,7 @@ local VIPLicenseCore = (function()
     return Core
 end)()
 
-    local UI={Version="LunarUI.V11.VaultConsole.3"}
+    local UI={Version="LunarUI.V11.VaultConsole.4"}
     local function member(o,k)
         if o==nil then return nil end
         local ok,v=pcall(function() return o[k] end);if ok then return v end
@@ -1103,6 +1578,7 @@ end)()
         if valid(d.Container) then pcall(function() d.Container:RemoveFromParent() end) end
         d.Submit=nil;d.Event=nil;d.Handle=nil;d.Container=nil;d.Parent=nil
         d.Input=nil;d.Button=nil;d.Status=nil;d.Title=nil;d.Detail=nil;d.Hint=nil;d.Design=nil;d.Cache=nil
+        d.KeyTime=nil;d.Devices=nil;d.KeyTimeText=nil;d.DevicesText=nil
     end
     -- "Obsidian Vault": warm gold / platinum on charcoal glass, with a
     -- crimson trust mark. All gradient/angle/brush work happens at
@@ -1311,7 +1787,7 @@ end)()
             diamond(76,58,10,color(176,44,60),9)
             line(76,58,76,70,1.4,color(255,224,150),9)
             rect(73,57,6,4,color(255,224,150),9)
-            text("ZAKPUBGSKIN",18,104,112,16,9,burgundy,7,true,true)
+            text("ZakPubgSkin",18,104,112,16,9,burgundy,7,true,true)
             for i=1,3 do
                 local y=138+(i-1)*22
                 rect(26,y,5,5,i==1 and color(232,178,74) or color(96,58,16),6)
@@ -1324,21 +1800,23 @@ end)()
             rect(149,13,W-162,2,color(220,158,46),6)
             if welcome then
                 text("SESSION VERIFIED",166,28,190,18,10,forest,7,true,false)
-                text("ZAKPUBGSKIN PREMIUM",W-180,28,154,18,10,burgundy,7,true,true)
+                text("ZakPubgSkin PREMIUM",W-180,28,154,18,10,burgundy,7,true,true)
                 d.Title=text("ACCESS GRANTED",166,48,W-192,34,24,white,7,true,false)
                 line(166,84,W-26,84,1,color(220,158,46),7)
                 diamond(W-34,84,7,color(176,44,60),7)
-                pill(166,104,W-192,58,{{96,58,16},{220,158,46},{74,42,10}},4,16)
-                rect(170,108,3,50,platinum,6)
+                pill(166,100,W-192,48,{{96,58,16},{220,158,46},{74,42,10}},4,16)
+                rect(170,104,3,40,platinum,6)
                 -- Verified check mark carved into the success badge.
-                line(184,126,194,136,2,color(255,224,150),8)
-                line(194,136,216,112,2,color(255,224,150),8)
-                d.Detail=text("NO KILL LIMIT",226,114,W-280,38,24,white,7,true,false)
-                d.Hint=text("PLAY SMART LIKE A PRO",166,176,W-192,24,15,forest,7,true,false)
+                line(184,120,194,130,2,color(255,224,150),8)
+                line(194,130,216,106,2,color(255,224,150),8)
+                d.Detail=text("NO KILL LIMIT",226,108,W-280,32,22,white,7,true,false)
+                d.KeyTime=text("KEY TIME : --:--:--",166,154,W-192,20,13,forest,7,true,false)
+                d.Devices=text("DEVICES : --/--",166,175,W-192,18,12,platinum,7,true,false)
+                d.Hint=text("PLAY SMART LIKE A PRO",166,196,W-192,16,11,forest,7,true,false)
             else
                 -- Vault console: everything lives in the right-hand bay.
                 text("PREMIUM ACCESS PORTAL",166,28,210,18,10,forest,7,true,false)
-                text("ZAKPUBGSKIN",W-150,28,124,20,10,platinum,7,true,true)
+                text("ZakPubgSkin",W-150,28,124,20,10,platinum,7,true,true)
                 d.Title=text("VERIFY YOUR LICENSE",166,48,W-192,30,21,white,7,true,false)
                 line(166,82,W-26,82,1,color(220,158,46),7)
                 diamond(W-34,82,7,color(176,44,60),7)
@@ -1419,7 +1897,11 @@ end)()
                 if not d.Visible or d.Busy then return end
                 if welcome then
                     destroy(d);d.Dismissed=true
-                    local l=_G.LunarLoginRuntime;if l and l.WelcomeUI==d then l.WelcomeUI=nil end
+                    local l=_G.LunarLoginRuntime
+                    if l then
+                        l.WelcomeDismissed=true
+                        if l.WelcomeUI==d then l.WelcomeUI=nil end
+                    end
                     return
                 end
                 local okRead,k=pcall(function() return d.Input:GetText() end)
@@ -1461,7 +1943,9 @@ end)()
     if not current or current.Scope~=expectedScope then
         if current and current.DestroyUI then current.DestroyUI() end
         local L={Authorized=false,Pending=false,NeedsUpdate=true,WelcomeShown=false,
-            Key="",Seed="",Scope=expectedScope,StorageVersion=1,Status="Paste your key to continue",Diagnostics={HTTP=0,DeviceReads=0}}
+            WelcomeDismissed=false,Key="",Seed="",Scope=expectedScope,StorageVersion=1,
+            Status="Paste your key to continue",StoredExpiresAt=nil,StoredDevicesUsed=nil,StoredDevicesMax=nil,LeaseKey="",
+            AutoTried=false,WelcomeClock=nil,Diagnostics={HTTP=0,DeviceReads=0}}
         _G.LunarLoginRuntime=L
         L.UIFactory=UI
         -- Identity is pinned independently of the feature-settings location.
@@ -1478,6 +1962,11 @@ end)()
         end
         local function digest(key,seed)
             return VIPLicenseCore.Primitives.md5("LUNAR-DEVICE-1\0"..L.Scope.."\0"..key.."\0"..seed)
+        end
+        local function leaseDigest(key,seed,expiresAt,used,max)
+            local function num(n) return type(n)=="number" and string.format("%.0f",math.floor(n)) or "" end
+            return VIPLicenseCore.Primitives.md5("LUNAR-LEASE-1\0"..L.Scope.."\0"..key.."\0"..seed
+                .."\0"..num(expiresAt).."\0"..num(used).."\0"..num(max))
         end
         local function readRecord(path,identity)
             if not (io and type(io.open)=="function") then return nil,"unreadable" end
@@ -1506,7 +1995,21 @@ end)()
             if identity or check or version then
                 if version~="1" or check~=digest(key,seed) then return nil,"invalid" end
             end
-            return {Key=key,Seed=seed,Path=path,Identity=identity,Checked=version=="1"},"valid"
+            local expRaw=data:match('%f[%w_]ExpiresAt%s*=%s*(%-?%d+)')
+            local usedRaw=data:match('%f[%w_]DevicesUsed%s*=%s*(%-?%d+)')
+            local maxRaw=data:match('%f[%w_]DevicesMax%s*=%s*(%-?%d+)')
+            local leaseCheck=data:match('%f[%w_]LeaseCheck%s*=%s*"([%x]+)"')
+            local expiresAt=expRaw and tonumber(expRaw) or nil
+            local devicesUsed=usedRaw and tonumber(usedRaw) or nil
+            local devicesMax=maxRaw and tonumber(maxRaw) or nil
+            if expiresAt or leaseCheck then
+                if not expiresAt or not leaseCheck
+                    or leaseCheck~=leaseDigest(key,seed,expiresAt,devicesUsed,devicesMax) then
+                    return nil,"invalid"
+                end
+            end
+            return {Key=key,Seed=seed,Path=path,Identity=identity,Checked=version=="1",
+                ExpiresAt=expiresAt,DevicesUsed=devicesUsed,DevicesMax=devicesMax},"valid"
         end
         local function candidates()
             local list,seen={},{}
@@ -1599,6 +2102,20 @@ end)()
                 if L.Key=="" and type(L.LoadPlainKey)=="function" then
                     L.Key=L.LoadPlainKey() or ""
                 end
+                local leaseRecord=nil
+                if L.Key~="" then
+                    for _,record in ipairs(list) do
+                        if record.Key==L.Key and record.ExpiresAt then leaseRecord=record;break end
+                    end
+                end
+                if leaseRecord then
+                    L.StoredExpiresAt=leaseRecord.ExpiresAt
+                    L.StoredDevicesUsed=leaseRecord.DevicesUsed
+                    L.StoredDevicesMax=leaseRecord.DevicesMax
+                    L.LeaseKey=L.Key
+                else
+                    L.StoredExpiresAt=nil;L.StoredDevicesUsed=nil;L.StoredDevicesMax=nil;L.LeaseKey=""
+                end
                 L.IdentityPinned=true;L.IdentityPersisted=true;L.HasIdentityRecord=first.Identity
                 L.IdentityError=nil;L.Dirty=true
                 L.Diagnostics.Identity=first.Identity and "restored" or "legacy_migration"
@@ -1613,24 +2130,47 @@ end)()
             if L.Key=="" and type(L.LoadPlainKey)=="function" then L.Key=L.LoadPlainKey() or "" end
             return true
         end
-        local function payload(key,seed)
+        local function payload(key,seed,lease)
+            local extra=""
+            if lease and type(lease.expiresAt)=="number" then
+                local e=math.floor(lease.expiresAt)
+                local u=type(lease.used)=="number" and math.floor(lease.used) or nil
+                local m=type(lease.max)=="number" and math.floor(lease.max) or nil
+                extra=', ExpiresAt = '..string.format("%.0f",e)
+                if u then extra=extra..', DevicesUsed = '..string.format("%.0f",u) end
+                if m then extra=extra..', DevicesMax = '..string.format("%.0f",m) end
+                extra=extra..', LeaseCheck = "'..leaseDigest(key,seed,e,u,m)..'"'
+            end
             return 'return { Version = 1, Scope = "'..L.Scope..'", KeyHex = "'..hex(key)
-                ..'", SeedHex = "'..hex(seed)..'", Check = "'..digest(key,seed)..'" }'
+                ..'", SeedHex = "'..hex(seed)..'", Check = "'..digest(key,seed)..'"'..extra..' }'
         end
-        local function verifiedWrite(path,identity,key,seed,data)
+        local function verifiedWrite(path,identity,key,seed,data,lease)
             local current,state=readRecord(path,identity)
-            if current and current.Checked and current.Seed==seed and current.Key==key then return true end
+            local function sameLease(rec)
+                if not rec then return false end
+                local e=lease and type(lease.expiresAt)=="number" and math.floor(lease.expiresAt) or nil
+                local u=lease and type(lease.used)=="number" and math.floor(lease.used) or nil
+                local m=lease and type(lease.max)=="number" and math.floor(lease.max) or nil
+                return rec.ExpiresAt==e and rec.DevicesUsed==u and rec.DevicesMax==m
+            end
+            if current and current.Checked and current.Seed==seed and current.Key==key
+                and sameLease(current) then return true end
             if state=="unreadable" or state=="other_scope" then return false end
             if current and current.Seed~=seed and (identity or not L.HasIdentityRecord) then return false end
             local ok=g_vipserver_ESPWriteSettings(path,data)
             if not ok then return false end
             local result=readRecord(path,identity)
             return result~=nil and result.Checked and result.Seed==seed and result.Key==key
+                and sameLease(result)
         end
         L.Save=function()
             if L.Seed=="" or L.IdentityError then return false end
             local key=L.AttemptKey or L.Key
-            local data=payload(key,L.Seed)
+            local lease=nil
+            if type(L.StoredExpiresAt)=="number" and L.LeaseKey==key then
+                lease={expiresAt=L.StoredExpiresAt,used=L.StoredDevicesUsed,max=L.StoredDevicesMax}
+            end
+            local data=payload(key,L.Seed,lease)
             local preferred=candidates()
             for _,base in ipairs(preferred) do
                 local device=identityPath(base)
@@ -1641,10 +2181,10 @@ end)()
                     and oldState~="other_scope" and currentState~="other_scope"
                     and (not old or old.Seed==L.Seed or L.HasIdentityRecord)
                     and (not current or current.Seed==L.Seed) then
-                    local a=verifiedWrite(device,true,key,L.Seed,data)
-                    local b=verifiedWrite(device..".bak",true,key,L.Seed,data)
-                    local c=verifiedWrite(base,false,key,L.Seed,data)
-                    local d=verifiedWrite(base..".bak",false,key,L.Seed,data)
+                    local a=verifiedWrite(device,true,key,L.Seed,data,lease)
+                    local b=verifiedWrite(device..".bak",true,key,L.Seed,data,lease)
+                    local c=verifiedWrite(base,false,key,L.Seed,data,lease)
+                    local d=verifiedWrite(base..".bak",false,key,L.Seed,data,lease)
                     if (a or b) and ((a and b) or c or d) then
                         L.Path=base;L.Key=key;L.IdentityPinned=true;L.IdentityPersisted=true;L.HasIdentityRecord=true
                         L.IdentityError=nil;L.Dirty=not (a and b and c and d)
@@ -1682,9 +2222,53 @@ end)()
             assert(saved or L.IdentityPersisted,"DEVICE_CACHE_SAVE_FAILED")
         end
         recover()
-        L.DestroyUI=function() destroy(L.LoginUI);destroy(L.WelcomeUI);L.LoginUI=nil;L.WelcomeUI=nil end
+        L.DestroyUI=function()
+            destroy(L.LoginUI);destroy(L.WelcomeUI)
+            L.LoginUI=nil;L.WelcomeUI=nil;L.WelcomeShown=false;L.WelcomeClock=nil;L.NeedsUpdate=true
+        end
         local function wake()
             local f=_G.LunarFeatures;if f and f.Wake and not f.Token.Stopped then f.Wake() end
+        end
+        local function formatRemaining(seconds)
+            if type(seconds)~="number" or seconds~=seconds then return "--:--:--" end
+            if seconds<=0 then return "EXPIRED" end
+            seconds=math.floor(seconds)
+            local days=math.floor(seconds/86400)
+            local hours=math.floor((seconds%86400)/3600)
+            local mins=math.floor((seconds%3600)/60)
+            local secs=seconds%60
+            if days>0 then return string.format("%dd %02d:%02d:%02d",days,hours,mins,secs) end
+            return string.format("%02d:%02d:%02d",hours,mins,secs)
+        end
+        local function formatDevices(used,max)
+            local function count(n)
+                if type(n)=="number" and n==n and n>=0 and n<1e9 then return math.floor(n) end
+                return nil
+            end
+            local u,m=count(used),count(max)
+            if not u and m then u=1 end
+            return (u and tostring(u) or "--").."/"..(m and tostring(m) or "--")
+        end
+        local function refreshWelcome()
+            local d=L.WelcomeUI
+            if not d or not valid(d.Container) then return end
+            local state=nil
+            if L.Auth and type(L.Auth.GetState)=="function" then
+                local ok,s=pcall(L.Auth.GetState)
+                if ok and type(s)=="table" then state=s end
+            end
+            if not state then return end
+            local target=tonumber(state.expiresAt) or tonumber(state.sessionExpiresAt)
+            local timeText="KEY TIME : "..(target and formatRemaining(target-os.time()) or "--:--:--")
+            if d.KeyTime and d.KeyTimeText~=timeText then
+                local ok=pcall(function() d.KeyTime:SetText(timeText) end)
+                if ok then d.KeyTimeText=timeText end
+            end
+            local devText="DEVICES : "..formatDevices(state.devicesUsed,state.devicesMax)
+            if d.Devices and d.DevicesText~=devText then
+                local ok=pcall(function() d.Devices:SetText(devText) end)
+                if ok then d.DevicesText=devText end
+            end
         end
         L.Core=VIPLicenseCore
         L.Auth=VIPLicenseCore.new(VIPLicenseConfig,{
@@ -1703,11 +2287,37 @@ end)()
             status=function(message,phase)
                 L.Status=message;L.Pending=phase=="pending"
                 if phase=="active" then
-                    L.Authorized=true;L.Key=L.AttemptKey or L.Key;L.Save()
+                    L.Authorized=true;L.Key=L.AttemptKey or L.Key
+                    local st=nil
+                    if L.Auth and type(L.Auth.GetState)=="function" then
+                        local ok,s=pcall(L.Auth.GetState);if ok then st=s end
+                    end
+                    if st then
+                        L.StoredExpiresAt=st.expiresAt
+                        L.StoredDevicesUsed=st.devicesUsed
+                        L.StoredDevicesMax=st.devicesMax
+                    end
+                    L.LeaseKey=L.Key
+                    L.Save()
                     if type(L.SavePlainKey)=="function" then pcall(L.SavePlainKey,L.Key) end
                     if _G.g_vipserver_LoadExtraSettings then pcall(_G.g_vipserver_LoadExtraSettings) end
                     destroy(L.LoginUI);L.LoginUI=nil
-                else L.Authorized=false end
+                    if L.WelcomeUI then destroy(L.WelcomeUI);L.WelcomeUI=nil end
+                    L.WelcomeShown=false;L.WelcomeDismissed=false;L.WelcomeClock=nil
+                else
+                    L.Authorized=false
+                    if phase=="expired" then
+                        -- Keep the stored expiry target so the HUD/panel can
+                        -- show EXPIRED and offline restarts stay expired.
+                        if L.WelcomeUI then destroy(L.WelcomeUI);L.WelcomeUI=nil end
+                        L.WelcomeShown=false;L.WelcomeClock=nil
+                    elseif phase~="pending" then
+                        L.StoredExpiresAt=nil;L.StoredDevicesUsed=nil;L.StoredDevicesMax=nil;L.LeaseKey=""
+                        if L.Seed~="" and not L.IdentityError then pcall(L.Save) end
+                        if L.WelcomeUI then destroy(L.WelcomeUI);L.WelcomeUI=nil end
+                        L.WelcomeShown=false;L.WelcomeClock=nil
+                    end
+                end
                 L.NeedsUpdate=true
                 local d=L.LoginUI
                 if d then
@@ -1720,29 +2330,63 @@ end)()
                 wake()
             end
         })
-        L.Authorized=L.Auth.IsAuthorized()
-        L.Login=function(key)
-            if L.Authorized or L.Pending then return false end
+        if L.StoredExpiresAt and L.Key~="" then
+            local restored=L.Auth.Restore(L.StoredExpiresAt,L.StoredDevicesUsed,L.StoredDevicesMax,L.Key)
             L.AutoTried=true
-            L.AttemptKey=type(key)=="string" and key:match("^%s*(.-)%s*$") or ""
-            if L.AttemptKey~="" and type(L.SavePlainKey)=="function" then pcall(L.SavePlainKey,L.AttemptKey) end
+            L.Authorized=restored
+            if not restored then L.Status="Key expired. Paste a new key." end
+        else
+            L.Authorized=L.Auth.IsAuthorized()
+        end
+        L.Login=function(key)
+            local trimmed=type(key)=="string" and key:match("^%s*(.-)%s*$") or ""
+            if #trimmed==0 or #trimmed>512 then return false end
+            L.AutoTried=true
+            L.AttemptKey=trimmed
+            -- New key: clear the old lease immediately and persist the key
+            -- with a blank lease so a crash cannot restore the old timing.
+            L.StoredExpiresAt=nil;L.StoredDevicesUsed=nil;L.StoredDevicesMax=nil
+            L.LeaseKey=trimmed
+            L.Key=trimmed
+            if L.WelcomeUI then destroy(L.WelcomeUI);L.WelcomeUI=nil end
+            L.WelcomeShown=false;L.WelcomeDismissed=false;L.WelcomeClock=nil
+            L.Authorized=false;L.Pending=false
+            if type(L.SavePlainKey)=="function" then pcall(L.SavePlainKey,L.AttemptKey) end
+            if L.Seed~="" and not L.IdentityError then pcall(L.Save) end
+            L.NeedsUpdate=true
             local ok,result=pcall(L.Auth.Login,L.AttemptKey)
             if not ok then L.Status="Login could not start";L.Pending=false;L.NeedsUpdate=true;wake();return false end
             return result
         end
         L.Logout=function()
-            L.Auth.Logout();L.Authorized=false;L.DestroyUI();L.NeedsUpdate=true;wake()
+            L.AttemptKey=nil
+            L.StoredExpiresAt=nil;L.StoredDevicesUsed=nil;L.StoredDevicesMax=nil;L.LeaseKey=""
+            L.Auth.Logout();L.Authorized=false;L.DestroyUI()
+            if L.Seed~="" and not L.IdentityError then pcall(L.Save) end
+            L.NeedsUpdate=true;wake()
         end
         L.Update=function()
             if L.Pending then L.Auth.Tick() end
             if L.Dirty and (not L.SaveRetryAt or os.time()>=L.SaveRetryAt or os.time()<L.SaveRetryAt-30) then L.Save() end
             if L.Authorized then
-                if not L.WelcomeShown then
-                    local d=UI.Build("welcome")
-                    if d then L.WelcomeUI=d;L.WelcomeShown=true end
+                local state=nil
+                local ok,s=pcall(L.Auth.GetState)
+                if ok and type(s)=="table" then state=s end
+                if state and state.authorized==false then
+                    L.Authorized=false
+                else
+                    if L.WelcomeUI and not valid(L.WelcomeUI.Container) then
+                        L.WelcomeUI=nil
+                        if not L.WelcomeDismissed then L.WelcomeShown=false end
+                    end
+                    if not L.WelcomeShown and not L.WelcomeDismissed then
+                        local d=UI.Build("welcome")
+                        if d then L.WelcomeUI=d;L.WelcomeShown=true;L.WelcomeClock=nil end
+                    end
+                    if L.WelcomeUI then refreshWelcome() end
+                    L.NeedsUpdate=true
+                    return
                 end
-                L.NeedsUpdate=not L.WelcomeShown or L.Dirty
-                return
             end
             local p=parent()
             -- Saved key present: verify it automatically once per process so
@@ -1770,6 +2414,401 @@ end)()
             periodicRecheck=false,expiryCheckPolicy="login_only",saveOK=not l.Dirty,identityState=l.Diagnostics.Identity}
     end
 
+end
+
+-- ---------------------------------------------------------------------------
+-- HUD watermark: "ZakPubgSkin" centered above the ESP counter, plus a live
+-- key-expiry countdown bottom-left in a plain outlined credit-line style.
+-- Built directly on the game's main HUD canvas, input-transparent, and
+-- refreshed at most once per second by the fast/settings tick (no new timer).
+-- ---------------------------------------------------------------------------
+do
+    local previous = _G.g_vipserver_OverlayRuntime
+    local function dropParts(parts, fallback)
+        local removed = false
+        if type(parts) == "table" then
+            for i = 1, #parts do
+                local w = parts[i]
+                if w ~= nil then pcall(function() w:RemoveFromParent() end); removed = true end
+            end
+        end
+        if not removed and fallback ~= nil and type(fallback) ~= "table" then
+            pcall(function() fallback:RemoveFromParent() end)
+        end
+    end
+    if type(previous) == "table" then
+        if previous.Container then pcall(function() previous.Container:RemoveFromParent() end) end
+        if previous.NameText then pcall(function() previous.NameText:RemoveFromParent() end) end
+        if previous.ExpiryText then pcall(function() previous.ExpiryText:RemoveFromParent() end) end
+        dropParts(previous.NameIconParts, previous.NameIcon)
+        dropParts(previous.ExpiryIconParts, previous.ExpiryIcon)
+    end
+    local O = {Clock = nil, Container = nil, Canvas = nil, NameText = nil, ExpiryText = nil, NameSlot = nil, ExpirySlot = nil, NameIcon = nil, ExpiryIcon = nil, NameIconParts = nil, ExpiryIconParts = nil, LastExpiryText = nil, LastNameY = nil}
+    _G.g_vipserver_OverlayRuntime = O
+    _G.__VIPOverlayToken = O
+
+    local function member(object, key)
+        if object == nil then return nil end
+        local ok, value = pcall(function() return object[key] end)
+        if ok then return value end
+        return nil
+    end
+    local function valid(object)
+        if object == nil then return false end
+        if slua and type(slua.isValid) == "function" then
+            local ok, value = pcall(slua.isValid, object)
+            return ok and value == true
+        end
+        return false
+    end
+    local vectorClass = rawget(_G, "FVector2D")
+    if vectorClass == nil then pcall(function() vectorClass = import("Vector2D") end) end
+    local colorClass = rawget(_G, "FLinearColor")
+    if colorClass == nil then pcall(function() colorClass = import("LinearColor") end) end
+    local function vector(x, y)
+        if vectorClass == nil then return nil end
+        local ok, v = pcall(vectorClass, x, y)
+        if ok then return v end
+        return nil
+    end
+    local function linear(r, g, b, a)
+        local function channel(v)
+            v = v / 255
+            if v <= 0.04045 then return v / 12.92 end
+            return ((v + 0.055) / 1.055) ^ 2.4
+        end
+        if colorClass == nil then return nil end
+        local ok, c = pcall(colorClass, channel(r), channel(g), channel(b), a or 1)
+        if ok then return c end
+        return nil
+    end
+    local function setVisibility(widget, visibility)
+        if widget == nil or visibility == nil then return end
+        local fn = member(widget, "SetWidgetVisibility") or member(widget, "SetVisibility")
+        if type(fn) == "function" then pcall(fn, widget, visibility) end
+    end
+    local function destroyOverlay()
+        if O.NameText then pcall(function() O.NameText:RemoveFromParent() end) end
+        if O.ExpiryText then pcall(function() O.ExpiryText:RemoveFromParent() end) end
+        dropParts(O.NameIconParts, O.NameIcon)
+        dropParts(O.ExpiryIconParts, O.ExpiryIcon)
+        if O.Container then pcall(function() O.Container:RemoveFromParent() end) end
+        O.Container = nil; O.Canvas = nil; O.NameText = nil; O.ExpiryText = nil
+        O.NameSlot = nil; O.ExpirySlot = nil
+        O.NameIcon = nil; O.ExpiryIcon = nil
+        O.NameIconParts = nil; O.ExpiryIconParts = nil
+        O.LastExpiryText = nil; O.LastNameY = nil
+    end
+    local function getCanvas()
+        local tool
+        local ok, t = pcall(require, "GameLua.Mod.BaseMod.Common.UI.InGameUITools")
+        if ok and type(member(t, "GetMainControlBaseUI")) == "function" then tool = t end
+        if not tool then
+            for _, path in ipairs({
+                "GameLua.Mod.BaseMod.Common.UI.InGameUITools",
+                "GameLua.Mod.BaseMod.Client.UI.InGameUITools",
+                "GameLua.Mod.D350.Client.UI.InGameUITools",
+                "GameLua.Mod.PlanPH.Client.UI.InGameUITools"
+            }) do
+                local okt, tt = pcall(require, path)
+                if okt and type(member(tt, "GetMainControlBaseUI")) == "function" then tool = tt; break end
+            end
+        end
+        if not tool then return nil end
+        local found, root = pcall(tool.GetMainControlBaseUI)
+        if not found or not valid(root) then return nil end
+        local p = member(root, "CanvasPanel_0")
+        if not valid(p) then p = member(root, "CanvasPanel_42") end
+        if not valid(p) then
+            local okNames, names = pcall(function() return root:GetChildNames() end)
+            if okNames and type(names) == "table" then
+                for _, name in ipairs(names) do
+                    if tostring(name):lower():find("canvas") then
+                        local candidate = member(root, name)
+                        if valid(candidate) then p = candidate; break end
+                    end
+                end
+            end
+        end
+        if valid(p) then return p end
+        return nil
+    end
+    local NAME_HEIGHT = 20
+    local NAME_TEXT = "ZakPubgSkin"
+    local ICON_SIZE = 20
+    local ICON_X = 18
+    local TEXT_X = ICON_X + ICON_SIZE + 6
+    local function make(class, outer)
+        local w
+        local ok = pcall(function()
+            if CGame == nil then return end
+            w = CGame:NewObjectFromPath("/Script/UMG." .. class, outer)
+        end)
+        if ok and valid(w) then return w end
+        return nil
+    end
+    local function buildOverlay()
+        local canvas = getCanvas()
+        if not valid(canvas) then return false end
+        local enums = nil
+        if UEnums ~= nil then
+            local eok, value = pcall(function() return UEnums.ESlateVisibility end)
+            if eok and value ~= nil then enums = value end
+        end
+        local passive = nil
+        if enums ~= nil then
+            local pok, value = pcall(function() return enums.SelfHitTestInvisible end)
+            if pok then passive = value end
+        end
+        if passive == nil then
+            local iok, value = pcall(import, "ESlateVisibility")
+            if iok and value ~= nil then
+                local pok, p = pcall(function() return value.SelfHitTestInvisible end)
+                if pok and p ~= nil then enums = value; passive = p end
+            end
+        end
+        if passive == nil then return false end
+        local slate = nil
+        pcall(function() slate = import("SlateColor") end)
+        local fontObject = nil
+        if slua and type(slua.loadObject) == "function" then
+            local loaded, obj = pcall(slua.loadObject, "/Engine/EngineFonts/Roboto.Roboto")
+            if loaded and valid(obj) then fontObject = obj end
+        end
+        local name, expiry, nameIcon, expiryIcon = nil, nil, nil, nil
+        local nameIconParts, expiryIconParts = {}, {}
+        local built = false
+        local ok, err = pcall(function()
+            local function styleText(w, size, c, bold, outlineSize, shadowOffset)
+                local font = member(w, "Font")
+                if font ~= nil then
+                    if type(font) == "table" then
+                        local copy = {}; for k, v in pairs(font) do copy[k] = v end; font = copy
+                    end
+                    font.Size = size
+                    if fontObject then
+                        font.FontObject = fontObject
+                        font.TypefaceFontName = bold and "Bold" or "Regular"
+                    end
+                    if font.OutlineSettings ~= nil then
+                        local outline = font.OutlineSettings
+                        if type(outline) == "table" then
+                            local copy = {}; for k, v in pairs(outline) do copy[k] = v end; outline = copy
+                        end
+                        outline.OutlineSize = outlineSize or 0
+                        if (outlineSize or 0) > 0 then
+                            local oc = linear(0, 0, 0, 0.95)
+                            if oc ~= nil then pcall(function() outline.OutlineColor = oc end) end
+                        end
+                        font.OutlineSettings = outline
+                    end
+                    pcall(function() w:SetFont(font) end)
+                    pcall(function() w.Font = font end)
+                end
+                local colored = false
+                if slate ~= nil and c ~= nil then
+                    local cok = pcall(function() w:SetColorAndOpacity(slate(c)); colored = true end)
+                    if not cok then colored = false end
+                end
+                if not colored and c ~= nil then pcall(function() w:SetColorAndOpacity(c) end) end
+                local so = tonumber(shadowOffset) or 0
+                local sc = linear(0, 0, 0, so > 0 and 0.9 or 0)
+                pcall(function()
+                    if w.SetShadowOffset then w:SetShadowOffset(vector(so, so)) end
+                    if w.SetShadowColorAndOpacity and sc ~= nil then w:SetShadowColorAndOpacity(sc) end
+                end)
+                pcall(function() w:SetAutoWrapText(false) end)
+            end
+
+            -- Game-safe vector icons drawn as rotated Border strokes directly
+            -- on the HUD canvas (same proven path as the ESP lines). No nested
+            -- CanvasPanel and no texture/glyph dependency.
+            local function iconShape(kind)
+                if kind == "telegram" then
+                    return {
+                        { 17.0, 3.8, 2.2, 9.0, 1.7 },
+                        { 2.2, 9.0, 8.0, 11.4, 1.6 },
+                        { 8.0, 11.4, 17.0, 3.8, 1.6 },
+                        { 8.0, 11.4, 11.2, 16.4, 1.6 },
+                        { 11.2, 16.4, 17.0, 3.8, 1.7 },
+                    }, linear(42, 168, 232, 1)
+                end
+                return {
+                    { 5.0, 6.2, 8.8, 10.0, 1.6 },
+                    { 8.8, 10.0, 5.0, 13.8, 1.6 },
+                    { 5.0, 13.8, 1.2, 10.0, 1.6 },
+                    { 1.2, 10.0, 5.0, 6.2, 1.6 },
+                    { 8.7, 10.0, 18.2, 10.0, 1.8 },
+                    { 13.5, 10.0, 13.5, 14.0, 1.7 },
+                    { 17.2, 10.0, 17.2, 13.0, 1.7 },
+                }, linear(255, 204, 40, 1)
+            end
+            local function iconStroke(ax, ay, bx, by, thickness, color, z, originX, originY, parts)
+                local dx, dy = bx - ax, by - ay
+                local len = math.sqrt(dx * dx + dy * dy)
+                if len <= 0 then return nil end
+                local angle
+                if dx == 0 then
+                    angle = dy >= 0 and 90 or -90
+                else
+                    angle = math.atan(dy / dx) * 180 / math.pi
+                    if dx < 0 then angle = angle + 180 end
+                end
+                local stroke = make("Border", canvas)
+                if not stroke then return nil end
+                if color ~= nil then pcall(function() stroke:SetBrushColor(color) end) end
+                setVisibility(stroke, passive)
+                pcall(function() stroke:SetRenderTransformPivot(vector(.5, .5)) end)
+                pcall(function() stroke:SetRenderAngle(angle) end)
+                local slot = canvas:AddChildToCanvas(stroke)
+                if not slot then pcall(function() stroke:RemoveFromParent() end); return nil end
+                slot:SetAutoSize(false)
+                slot:SetSize(vector(len, thickness))
+                slot:SetZOrder(z or 1)
+                local anchors = slot:GetAnchors()
+                if anchors ~= nil then
+                    anchors.Minimum = vector(0, 1)
+                    anchors.Maximum = vector(0, 1)
+                    slot:SetAnchors(anchors)
+                end
+                slot:SetAlignment(vector(0, 1))
+                slot:SetPosition(vector(originX + (ax + bx - len) / 2,
+                    originY - ICON_SIZE + (ay + by) / 2 + thickness / 2))
+                if parts ~= nil then parts[#parts + 1] = stroke end
+                return stroke
+            end
+            local function drawIcon(kind, originX, originY, parts)
+                local shape, mainColor = iconShape(kind)
+                local shadowColor = linear(0, 0, 0, 0.95)
+                for _, s in ipairs(shape) do
+                    iconStroke(s[1] + 0.9, s[2] + 0.9, s[3] + 0.9, s[4] + 0.9,
+                        (s[5] or 1.6) + 0.7, shadowColor, 9101, originX, originY, parts)
+                end
+                for _, s in ipairs(shape) do
+                    iconStroke(s[1], s[2], s[3], s[4], s[5] or 1.6, mainColor, 9102, originX, originY, parts)
+                end
+                return parts[1]
+            end
+
+            -- Owner name: bold blue line directly above the expiry line at
+            -- the bottom-left, keeping the top HUD clean for the ESP counter.
+            name = make("TextBlock", canvas)
+            if not name then error("OVERLAY_NAME_FAILED") end
+            name:SetText(NAME_TEXT)
+            styleText(name, 18, linear(48, 82, 255, 1), true, 1, 1.25)
+            setVisibility(name, passive)
+            pcall(function() if name.SetJustification then name:SetJustification(0) end end)
+            local nameSlot = canvas:AddChildToCanvas(name)
+            if not nameSlot then error("OVERLAY_NAME_SLOT_FAILED") end
+            nameSlot:SetAutoSize(false)
+            nameSlot:SetSize(vector(320, NAME_HEIGHT))
+            nameSlot:SetZOrder(9100)
+            local nameAnchors = nameSlot:GetAnchors()
+            nameAnchors.Minimum = vector(0, 1)
+            nameAnchors.Maximum = vector(0, 1)
+            nameSlot:SetAnchors(nameAnchors)
+            nameSlot:SetAlignment(vector(0, 1))
+            nameSlot:SetPosition(vector(TEXT_X, -60))
+
+            -- Telegram paper-plane icon sits BEFORE (left of) the owner name.
+            nameIcon = drawIcon("telegram", ICON_X, -60, nameIconParts)
+            if not nameIcon then error("OVERLAY_NAME_ICON_FAILED") end
+
+            -- Key expiry: plain red credit-line style text at bottom-left,
+            -- raised slightly for a clean gap from the screen edge.
+            expiry = make("TextBlock", canvas)
+            if not expiry then error("OVERLAY_EXPIRY_FAILED") end
+            expiry:SetText("KEY EXPIRY : --:--:--")
+            styleText(expiry, 15, linear(178, 20, 28, 1), true, 1, 1.25)
+            setVisibility(expiry, passive)
+            pcall(function() if expiry.SetJustification then expiry:SetJustification(0) end end)
+            local expirySlot = canvas:AddChildToCanvas(expiry)
+            if not expirySlot then error("OVERLAY_EXPIRY_SLOT_FAILED") end
+            expirySlot:SetAutoSize(false)
+            expirySlot:SetSize(vector(380, 22))
+            expirySlot:SetZOrder(9100)
+            local expiryAnchors = expirySlot:GetAnchors()
+            expiryAnchors.Minimum = vector(0, 1)
+            expiryAnchors.Maximum = vector(0, 1)
+            expirySlot:SetAnchors(expiryAnchors)
+            expirySlot:SetAlignment(vector(0, 1))
+            expirySlot:SetPosition(vector(TEXT_X, -34))
+
+            -- Gold key icon sits BEFORE (left of) the expiry countdown.
+            expiryIcon = drawIcon("key", ICON_X, -35, expiryIconParts)
+            if not expiryIcon then error("OVERLAY_EXPIRY_ICON_FAILED") end
+
+            O.Container = nil; O.Canvas = canvas; O.NameText = name; O.ExpiryText = expiry
+            O.NameSlot = nameSlot; O.ExpirySlot = expirySlot
+            O.NameIcon = nameIcon; O.ExpiryIcon = expiryIcon
+            O.NameIconParts = nameIconParts; O.ExpiryIconParts = expiryIconParts
+            O.LastExpiryText = nil; O.LastNameY = nil
+            built = true
+        end)
+        if not built or not ok then
+            pcall(function() if name then name:RemoveFromParent() end end)
+            pcall(function() if expiry then expiry:RemoveFromParent() end end)
+            for i = 1, #nameIconParts do pcall(function() nameIconParts[i]:RemoveFromParent() end) end
+            for i = 1, #expiryIconParts do pcall(function() expiryIconParts[i]:RemoveFromParent() end) end
+            return false
+        end
+        return true
+    end
+    local function expiryTarget()
+        local target = nil
+        local login = _G.LunarLoginRuntime
+        local auth = login and login.Auth
+        if auth and type(auth.GetState) == "function" then
+            local ok, state = pcall(auth.GetState)
+            if ok and type(state) == "table" then
+                target = tonumber(state.expiresAt) or tonumber(state.sessionExpiresAt) or tonumber(state.fixedExpiry)
+            end
+        end
+        if not target then
+            local session = rawget(_G, "__LunarLicenseSessionV7")
+            if type(session) == "table" then target = tonumber(session.expiresAt) end
+        end
+        return target
+    end
+    local function formatRemaining(seconds)
+        if seconds <= 0 then return "EXPIRED" end
+        seconds = math.floor(seconds)
+        local days = math.floor(seconds / 86400)
+        local hours = math.floor((seconds % 86400) / 3600)
+        local mins = math.floor((seconds % 3600) / 60)
+        local secs = seconds % 60
+        if days > 0 then
+            return string.format("%dd %02d:%02d:%02d", days, hours, mins, secs)
+        end
+        return string.format("%02d:%02d:%02d", hours, mins, secs)
+    end
+    function _G.g_vipserver_OverlayTick()
+        if _G.__VIPOverlayToken ~= O then return false end
+        local now = nil
+        pcall(function() if os and os.time then now = os.time() end end)
+        if type(now) ~= "number" then return false end
+        if O.Clock == now then return true end
+        O.Clock = now
+        local canvas = getCanvas()
+        local needsBuild = not valid(O.NameText) or not valid(O.ExpiryText)
+            or not valid(O.NameIcon) or not valid(O.ExpiryIcon)
+            or (canvas ~= nil and O.Canvas ~= canvas) or O.Canvas == nil or not valid(O.Canvas)
+        if needsBuild then
+            if O.NameText ~= nil or O.ExpiryText ~= nil or O.NameIcon ~= nil or O.ExpiryIcon ~= nil or O.Container ~= nil then destroyOverlay() end
+            if not buildOverlay() then return false end
+        end
+        local target = expiryTarget()
+        local text = "KEY EXPIRY : --:--:--"
+        if type(target) == "number" then
+            local left = target - now
+            text = "KEY EXPIRY : " .. formatRemaining(left)
+        end
+        if O.LastExpiryText ~= text and valid(O.ExpiryText) then
+            local ok = pcall(function() O.ExpiryText:SetText(text) end)
+            if ok then O.LastExpiryText = text end
+        end
+        return true
+    end
 end
 
 -- Settings registration follows the supplied working native-page reference.
@@ -2093,7 +3132,7 @@ do
     AimStack[#AimStack+1]=stSlider("StackAimSniperDist","      Distance [100-Max]",1,100,"LunarStack_StackAimSniper",5)
     AimStack[#AimStack+1]=stSlider("StackAimSniperPred","      Movement Prediction (0-100)",0,100,"LunarStack_StackAimSniper")
 
-    local page={Key="HackMenu",Text="ZAKPUBGSKIN™ MENU",UIKey="Setting_Page_Privacy",Category={
+    local page={Key="HackMenu",Text="ZakPubgSkin™ MENU",UIKey="Setting_Page_Privacy",Category={
         {Key="Lunar_AimStack",Text="VIP AIMBOT",Stack=AimStack},
         {Key="Lunar_ESP_V1",Text="ESP V1",Stack=V1},
         {Key="Lunar_ESP_V2",Text="ESP V2",Stack=V2},
@@ -2336,11 +3375,13 @@ local ESP_REAL = g_vipserver_ESPColor(0.90, 0.14, 0.14, 0.98)
 local ESP_BOT  = g_vipserver_ESPColor(0.18, 0.86, 0.36, 0.98)
 local ESP_WHITE = g_vipserver_ESPColor(1.0, 1.0, 1.0, 1.0)
 local ESP_BLACK = g_vipserver_ESPColor(0.0, 0.0, 0.0, 1.0)
--- Snap line state colors: visible=green, hidden=red, knocked=white, bot=black
+-- Snap line state colors: visible=green, hidden=red, knocked=white, bot=black (V2)
 local ESP_LINE_VISIBLE = g_vipserver_ESPColor(0.10, 1.00, 0.25, 1.0)
 local ESP_LINE_HIDDEN  = g_vipserver_ESPColor(1.00, 0.10, 0.10, 1.0)
 local ESP_LINE_KNOCK   = g_vipserver_ESPColor(1.00, 1.00, 1.00, 1.0)
 local ESP_LINE_BOT     = g_vipserver_ESPColor(0.00, 0.00, 0.00, 1.0)
+-- ESP V1 bot snap line color: purple (matches the behind-camera bot marker).
+local ESP_LINE_BOT_V1  = g_vipserver_ESPColor(0.82, 0.30, 1.00, 1.0)
 local ESP_TEXT_CLEAR = g_vipserver_ESPColor(0.0,0.0,0.0,0.0)
 -- Premium text drop shadow (applied after the font reset clears shadows).
 local ESP_TEXT_SHADOW = g_vipserver_ESPColor(0.0,0.0,0.0,0.88)
@@ -2952,7 +3993,7 @@ local function g_vipserver_ESPHasLineOfSight(pc, character)
 end
 
 -- Snap line state resolver made by VIP Server.
--- Priority: knocked (white) -> bot (black) -> visible (green) / hidden (red).
+-- Priority: knocked (white) -> bot (purple on V1, black on V2) -> visible (green) / hidden (red).
 -- Visibility is cached briefly so moving behind cover does not thrash colors.
 local g_vipserver_ESPLineStateCache = {}
 local function g_vipserver_ESPLineColorFor(pc, character, key, isBot, now, scope)
@@ -2982,7 +4023,7 @@ local function g_vipserver_ESPLineColorFor(pc, character, key, isBot, now, scope
         g_vipserver_ESPLineStateCache[cacheKey] = rec
     end
     if rec.Knocked then return "KNOCK", ESP_LINE_KNOCK end
-    if isBot then return "BOT", ESP_LINE_BOT end
+    if isBot then return "BOT", (scope == "V1" and ESP_LINE_BOT_V1 or ESP_LINE_BOT) end
     if rec.Hidden then return "HIDDEN", ESP_LINE_HIDDEN end
     return "VISIBLE", ESP_LINE_VISIBLE
 end
@@ -3731,32 +4772,218 @@ ESPShared.BehindColors={
     Real=g_vipserver_ESPColor(1.00,0.52,0.12,1.0),
     Bot=g_vipserver_ESPColor(0.82,0.30,1.00,1.0),
 }
-function ESPShared.BehindEdge(pc,actor,state)
+-- Native rotation access differs between builds. Keep a short-lived per-player
+-- yaw cache so a single failed accessor cannot make every off-screen tracer
+-- disappear for a frame.
+ESPShared._ViewYawByPC=setmetatable({},{__mode="k"})
+function ESPShared.RotationYaw(rot)
+    if rot==nil then return nil end
+    local ok,yaw=pcall(function() return tonumber(rot.Yaw) end)
+    if ok and ESPShared.Finite(yaw) then return yaw end
+    ok,yaw=pcall(function() return tonumber(rot.yaw) end)
+    if ok and ESPShared.Finite(yaw) then return yaw end
+    ok,yaw=pcall(function() return tonumber(rot.Y) end)
+    if ok and ESPShared.Finite(yaw) then return yaw end
+    ok,yaw=pcall(function()
+        local fn=rot.GetYaw
+        if type(fn)=="function" then return tonumber(fn(rot)) end
+    end)
+    if ok and ESPShared.Finite(yaw) then return yaw end
+    return nil
+end
+function ESPShared.GetViewYaw(pc,me)
+    if not ESPShared.ProjectionControllerValid(pc) then return nil end
+    local frame=ESPShared.Frame
+    local cache=ESPShared._ViewYawByPC[pc]
+    if cache and cache.Yaw~=nil then
+        if frame.Active and cache.Frame==frame then return cache.Yaw end
+        if frame.Active and cache.At and frame.Now>=cache.At and frame.Now-cache.At<0.05 then return cache.Yaw end
+    end
+    local yaw=nil
+    local camManager=nil
+    pcall(function()
+        if GameplayStaticsESP and GameplayStaticsESP.GetPlayerCameraManager then
+            camManager=GameplayStaticsESP.GetPlayerCameraManager(pc,0)
+        end
+    end)
+    if not g_vipserver_ESPValid(camManager) then pcall(function() camManager=pc.PlayerCameraManager end) end
+    if not g_vipserver_ESPValid(camManager) then
+        pcall(function()
+            if type(pc.GetPlayerCameraManager)=="function" then camManager=pc:GetPlayerCameraManager() end
+        end)
+    end
+    if g_vipserver_ESPValid(camManager) then
+        local ok,rot=pcall(function() return camManager:GetCameraRotation() end)
+        if ok then yaw=ESPShared.RotationYaw(rot) end
+        if yaw==nil then
+            ok,rot=pcall(function() return camManager.CameraRotation end)
+            if ok then yaw=ESPShared.RotationYaw(rot) end
+        end
+        if yaw==nil then
+            local pov=nil
+            pcall(function()
+                if type(camManager.GetCameraCachePOV)=="function" then pov=camManager:GetCameraCachePOV() end
+            end)
+            if pov==nil then
+                pcall(function()
+                    if camManager.CameraCache then pov=camManager.CameraCache.POV end
+                end)
+            end
+            if pov then
+                pcall(function() yaw=ESPShared.RotationYaw(pov.Rotation) or ESPShared.RotationYaw(pov) end)
+            end
+        end
+    end
+    if yaw==nil then
+        local ok,rot=pcall(function()
+            if type(pc.GetControlRotation)=="function" then return pc:GetControlRotation() end
+        end)
+        if ok then yaw=ESPShared.RotationYaw(rot) end
+    end
+    if yaw==nil then
+        local ok,rot=pcall(function() return pc.ControlRotation end)
+        if ok then yaw=ESPShared.RotationYaw(rot) end
+    end
+    if yaw==nil then
+        local ok,a,b=pcall(function()
+            if type(pc.GetPlayerViewPoint)=="function" then return pc:GetPlayerViewPoint() end
+        end)
+        if ok then yaw=ESPShared.RotationYaw(a) or ESPShared.RotationYaw(b) end
+    end
+    if yaw==nil then
+        local ok,rot=pcall(function()
+            if type(pc.GetCameraRotation)=="function" then return pc:GetCameraRotation() end
+        end)
+        if ok then yaw=ESPShared.RotationYaw(rot) end
+    end
+    if yaw==nil and me~=nil then
+        local ok,rot=pcall(function() return me:GetActorRotation() end)
+        if ok then yaw=ESPShared.RotationYaw(rot) end
+        if yaw==nil then
+            ok,rot=pcall(function() return me:K2_GetActorRotation() end)
+            if ok then yaw=ESPShared.RotationYaw(rot) end
+        end
+        if yaw==nil then
+            ok,rot=pcall(function() return me:GetBaseAimRotation() end)
+            if ok then yaw=ESPShared.RotationYaw(rot) end
+        end
+        if yaw==nil then
+            ok,rot=pcall(function() return me.Rotation end)
+            if ok then yaw=ESPShared.RotationYaw(rot) end
+        end
+        if yaw==nil then
+            ok,rot=pcall(function() return me.ActorRotation end)
+            if ok then yaw=ESPShared.RotationYaw(rot) end
+        end
+    end
+    local now=frame.Active and frame.Now or g_vipserver_ESPNow()
+    if yaw==nil and cache and cache.Yaw~=nil and ESPShared.Finite(cache.At)
+        and now>=cache.At and now-cache.At<=0.5 then
+        yaw=cache.Yaw
+    end
+    if yaw~=nil then
+        yaw=((yaw%360.0)+360.0)%360.0
+        ESPShared._ViewYawByPC[pc]={Frame=frame.Active and frame or nil,Yaw=yaw,At=now}
+    end
+    return yaw
+end
+function ESPShared.BehindEdge(pc,actor,state,rearArcDegrees)
     if not ESPShared.ProjectionControllerValid(pc) then return nil end
     local me=g_vipserver_ESPGetLocalCharacter()
     if not g_vipserver_ESPValid(me) then return nil end
-    local mine=ESPShared.GetFrameRecord(me).Location
-    local theirs=ESPShared.GetFrameRecord(actor).Location
-    if not ESPShared.VectorValues(mine) or not ESPShared.VectorValues(theirs) then return nil end
-    local rot=nil
-    pcall(function() rot=pc:GetControlRotation() end)
-    if not rot then return nil end
-    local okYaw,yaw=pcall(function() return tonumber(rot.Yaw) end)
-    if not okYaw or not yaw then return nil end
+    local mineEntry=ESPShared.GetFrameRecord(me)
+    local actorEntry=ESPShared.GetFrameRecord(actor)
+    local mx,my,mz=ESPShared.VectorValues(mineEntry.Location)
+    local tx,ty,tz=ESPShared.VectorValues(actorEntry.Location)
+    -- Default marker covers the rear ~180-degree sector. A rearArcDegrees
+    -- wider than 180 also emits side markers outside the front view cone;
+    -- 360 keeps an edge tracer alive for every off-screen enemy direction.
+    local forwardLimit=-0.12
+    local fullCircle=false
+    if ESPShared.Finite(rearArcDegrees) then
+        local arc=math.max(0.0,math.min(360.0,rearArcDegrees))
+        if arc>=359.999 then
+            fullCircle=true
+        else
+            forwardLimit=math.cos((180.0-arc*0.5)*math.pi/180.0)
+        end
+    end
+    if not fullCircle then
+        -- ESP V2 path: keep its original control-rotation and range behavior.
+        if not mx or not tx then return nil end
+        local rot=nil
+        pcall(function() rot=pc:GetControlRotation() end)
+        if not rot then return nil end
+        local okYaw,yaw=pcall(function() return tonumber(rot.Yaw) end)
+        if not okYaw or not yaw then return nil end
+        local dx,dy=tx-mx,ty-my
+        local flat=math.sqrt(dx*dx+dy*dy)
+        if flat<50.0 then return nil end
+        local rad=yaw*math.pi/180.0
+        local fx,fy=math.cos(rad),math.sin(rad)
+        local forward=(dx*fx+dy*fy)/flat
+        if forward>forwardLimit then return nil end
+        local rx,ry=-fy,fx
+        local side=(dx*rx+dy*ry)/flat
+        local minX,minY,maxX,maxY=ESPShared.CanvasBounds(pc,state)
+        local margin=16.0
+        local x=side>=0 and (maxX-margin) or (minX+margin)
+        local h=maxY-minY
+        local lift=ESPShared.SafeNumber((tz-mz)/700.0,-0.75,0.75)
+        local y=(minY+maxY)*0.5-lift*h*0.34
+        return x,y,side,forward
+    end
+
+    -- ESP V1 360-degree path: never drop the tracer when the enemy leaves the
+    -- viewport. Use projected off-screen coordinates when available, otherwise
+    -- a side marker. A missing/failed rotation read falls back to yaw 0 so the
+    -- line still renders instead of returning nil.
+    local dx,dy,dz=0.0,0.0,0.0
+    local flat=0.0
+    if mx and tx then
+        dx,dy,dz=tx-mx,ty-my,tz-mz
+        flat=math.sqrt(dx*dx+dy*dy)
+    end
+    local minX,minY,maxX,maxY=ESPShared.CanvasBounds(pc,state)
+    if not (ESPShared.Finite(minX) and ESPShared.Finite(minY)
+        and ESPShared.Finite(maxX) and ESPShared.Finite(maxY)
+        and maxX-minX>2.0 and maxY-minY>2.0) then
+        local w,h=ESPShared.ViewSize(pc)
+        w=ESPShared.SafeNumber(w,2400.0,1.0,1e6)
+        h=ESPShared.SafeNumber(h,1080.0,1.0,1e6)
+        minX,minY,maxX,maxY=0.0,0.0,w,h
+    end
+    local margin=math.min(16.0,(maxX-minX)*0.25,(maxY-minY)*0.25)
+    local raw=nil
+    if actorEntry.HasHead then raw=actorEntry.RawHead end
+    if raw==nil and actorEntry.HasFeet then raw=actorEntry.RawFeet end
+    if raw~=nil and ESPShared.Finite(raw.X) and ESPShared.Finite(raw.Y)
+        and math.abs(raw.X)<1e7 and math.abs(raw.Y)<1e7 then
+        local sx,sy,ox,oy=ESPShared.CanvasTransform(state)
+        local px=raw.X*sx+ox
+        local py=raw.Y*sy+oy
+        if ESPShared.Finite(px) and ESPShared.Finite(py) then
+            local x=math.max(minX+margin,math.min(maxX-margin,px))
+            local y=math.max(minY+margin,math.min(maxY-margin,py))
+            return x,y,0.0,0.0
+        end
+    end
+    if flat<0.001 then
+        if not mx or not tx then
+            return maxX-margin,(minY+maxY)*0.5,0.0,0.0
+        end
+        dx,dy,flat=1.0,0.0,1.0
+    end
+    local yaw=ESPShared.GetViewYaw(pc,me)
+    if yaw==nil then yaw=0.0 end
     local rad=yaw*math.pi/180.0
     local fx,fy=math.cos(rad),math.sin(rad)
-    local dx,dy=theirs.X-mine.X,theirs.Y-mine.Y
-    local flat=math.sqrt(dx*dx+dy*dy)
-    if flat<50.0 then return nil end
     local forward=(dx*fx+dy*fy)/flat
-    if forward>-0.12 then return nil end
     local rx,ry=-fy,fx
     local side=(dx*rx+dy*ry)/flat
-    local minX,minY,maxX,maxY=ESPShared.CanvasBounds(pc,state)
-    local margin=16.0
     local x=side>=0 and (maxX-margin) or (minX+margin)
     local h=maxY-minY
-    local lift=ESPShared.SafeNumber((theirs.Z-mine.Z)/700.0,-0.75,0.75)
+    local lift=ESPShared.SafeNumber((tz-mz)/700.0,-0.75,0.75)
     local y=(minY+maxY)*0.5-lift*h*0.34
     return x,y,side,forward
 end
@@ -5436,13 +6663,14 @@ do
     end
     local paths=g_vipserver_ESPSettingsPaths()
     for i,path in ipairs(paths) do paths[i]=path:gsub("VIP_SERVER_UMG_ESP_settings.lua$","VIP_SERVER_FEATURES_V3_settings.lua") end
+    local loadedSettings=false
+    local sawStackField=false
+    local savedStackVersion=nil
     if io and io.open then
         for _,path in ipairs(paths) do
-            local ok,file=pcall(io.open,path,"r")
-            if ok and file then
-                local readOK,payload=pcall(function() return file:read("*a") end)
-                pcall(function() file:close() end)
-                if readOK and type(payload)=="string" then
+            local payload=g_vipserver_ESPReadSettingsPayload(path,true)
+            if payload then
+                    loadedSettings=true
                     F.SettingsReadPath=path
                     for _,key in ipairs({"AimEnabled","WallEnabled","IpadEnabled","Aim2Enabled"}) do
                         local val=payload:match("%f[%w_]"..key.."%s*=%s*(%a+)")
@@ -5470,7 +6698,7 @@ do
                         local val=payload:match("%f[%w_]"..key.."%s*=%s*([%d%.%-]+)")
                         if val then settings[key]=number(val,0,100,settings[key]) end
                     end
-                    for _,key in ipairs({"AimVisCheck","AimIgKnock","AimIgBot"}) do
+                    for _,key in ipairs({"AimVisCheck","AimIgKnock","AimIgBot","AimSniperScope","AimShotgun"}) do
                         local val=payload:match("%f[%w_]"..key.."%s*=%s*(%a+)")
                         if val=="true" or val=="false" then settings[key]=val=="true" end
                     end
@@ -5498,11 +6726,14 @@ do
                     -- CUSTOM AIMBOT STACK persistence
                     for key,range in pairs(STACK_RANGES) do
                         local val=payload:match("%f[%w_]"..key.."%s*=%s*([%d%.%-]+)")
-                        if val then settings[key]=number(val,range[1],range[2],settings[key]) end
+                        if val then
+                            settings[key]=number(val,range[1],range[2],settings[key]);sawStackField=true
+                            if key=="StackAimVersion" then savedStackVersion=tonumber(val) end
+                        end
                     end
                     for key in pairs(STACK_BOOLS) do
                         local val=payload:match("%f[%w_]"..key.."%s*=%s*(%a+)")
-                        if val=="true" or val=="false" then settings[key]=val=="true" end
+                        if val=="true" or val=="false" then settings[key]=val=="true";sawStackField=true end
                     end
                     for _,key in ipairs({"Name","Line","Health","Distance","EnemyCounter"}) do
                         local val=payload:match("%f[%w_]V1_"..key.."%s*=%s*(%a+)")
@@ -5513,7 +6744,6 @@ do
                         if val=="true" or val=="false" then _G.g_vipserver_ESPOptions[key]=val=="true" end
                     end
                     break
-                end
             end
         end
     end
@@ -5522,18 +6752,27 @@ do
     end
     -- Purane build ki stack values (100-120 speed, 50-400 dist) ko ek baar
     -- online defaults par reset karo. Naye users ke liye no-op.
+    -- Agar user ki saved file me stack values hain lekin purana version field
+    -- missing hai, to values ko reset na karo (warna settings bar-bar default
+    -- par chali jati hain); sirf version upgrade mark karo.
     if settings.StackAimVersion<2 then
-        settings.StackAimHipSpeed=50;settings.StackAimHipFOV=30;settings.StackAimHipDist=250
-        settings.StackAimHipBone=1;settings.StackAimHipCond=1
-        settings.StackAimScopeSpeed=40;settings.StackAimScopeFOV=20;settings.StackAimScopeDist=300
-        settings.StackAimScopeBone=2;settings.StackAimScopeCond=1
-        settings.StackAimScopePred=0;settings.StackAimScopeRecoil=0
-        settings.StackAimSGSpeed=80;settings.StackAimSGFOV=40;settings.StackAimSGDist=30
-        settings.StackAimSGBone=2;settings.StackAimSGCond=1
-        settings.StackAimSniperSpeed=30;settings.StackAimSniperFOV=20;settings.StackAimSniperDist=400
-        settings.StackAimSniperBone=1;settings.StackAimSniperCond=2;settings.StackAimSniperPred=0
-        settings.StackAimHipfire=true;settings.StackAimScopeAll=true
-        settings.StackAimVersion=2
+        if loadedSettings and sawStackField and savedStackVersion==nil then
+            settings.StackAimVersion=2
+            F.Dirty=true
+        else
+            settings.StackAimHipSpeed=50;settings.StackAimHipFOV=30;settings.StackAimHipDist=250
+            settings.StackAimHipBone=1;settings.StackAimHipCond=1
+            settings.StackAimScopeSpeed=40;settings.StackAimScopeFOV=20;settings.StackAimScopeDist=300
+            settings.StackAimScopeBone=2;settings.StackAimScopeCond=1
+            settings.StackAimScopePred=0;settings.StackAimScopeRecoil=0
+            settings.StackAimSGSpeed=80;settings.StackAimSGFOV=40;settings.StackAimSGDist=30
+            settings.StackAimSGBone=2;settings.StackAimSGCond=1
+            settings.StackAimSniperSpeed=30;settings.StackAimSniperFOV=20;settings.StackAimSniperDist=400
+            settings.StackAimSniperBone=1;settings.StackAimSniperCond=2;settings.StackAimSniperPred=0
+            settings.StackAimHipfire=true;settings.StackAimScopeAll=true
+            settings.StackAimVersion=2
+            if loadedSettings then F.Dirty=true end
+        end
     end
     if settings.Aim2Enabled then settings.AimEnabled=false end
     if _G.g_vipserver_VIPShotESP then
@@ -5562,15 +6801,35 @@ do
         lines[#lines+1]="  EspMaster = "..tostring(_G.g_vipserver_VIPShotESP and _G.g_vipserver_VIPShotESP.Enabled==true)..","
         lines[#lines+1]="}"
         local payload=table.concat(lines,"\n")
-        local savePaths=F.SettingsReadPath and {F.SettingsReadPath} or paths
+        -- Always try the preferred file first, then every known SaveGames
+        -- location. A single unwritable path must never discard the user's
+        -- settings (BGMI/scoped storage builds used to hit this).
+        local savePaths, seen = {}, {}
+        local function addSavePath(candidate)
+            candidate = g_vipserver_ESPNormalizeSettingsPath(candidate)
+            if type(candidate)=="string" and candidate:sub(-4)==".bak" then candidate=candidate:sub(1,-5) end
+            if type(candidate)=="string" and candidate~="" and not seen[candidate] then
+                seen[candidate]=true
+                savePaths[#savePaths+1]=candidate
+            end
+        end
+        addSavePath(F.SettingsReadPath)
+        for _,candidate in ipairs(paths) do addSavePath(candidate) end
+        if #savePaths==0 then F.Diagnostics.LastSaveError="No settings paths";F.Diagnostics.LastSaveOK=false;return false end
+        local lastError = "Settings paths unavailable"
         for _,path in ipairs(savePaths) do
             local wrote,reason,atomic=g_vipserver_ESPWriteSettings(path,payload)
             if wrote then
-                F.SettingsReadPath=path;F.Dirty=false;F.Diagnostics.LastSaveOK=true;F.Diagnostics.LastSavePath=path;F.Diagnostics.AtomicSave=atomic
+                -- Keep a rollback copy. Failure here does not fail the save.
+                pcall(g_vipserver_ESPWriteSettings,path..".bak",payload)
+                F.SettingsReadPath=path;F.Dirty=false;F.Diagnostics.LastSaveOK=true
+                F.Diagnostics.LastSavePath=path;F.Diagnostics.AtomicSave=atomic
+                F.Diagnostics.LastSaveError=nil
                 return true
             end
-            F.Diagnostics.LastSaveError=reason
+            lastError=reason or lastError
         end
+        F.Diagnostics.LastSaveError=lastError
         F.Diagnostics.LastSaveOK=false
         return false
     end
@@ -5585,7 +6844,7 @@ do
         settings.IpadFOV=number(value,90,120,120)
         _G.LexusState.CustomTextData.IpadViewFOV=settings.IpadFOV
         pcall(g_vipserver_ApplyiPadView)
-        F.MarkDirty()
+        F.MarkDirty(true)
     end
     -- V9.9: ek hi jagah se saare aim knobs likhte hain. Manual ON ho to
     -- per-mode (hip/ADS/sniper/shotgun) values, warna global Aim FOV/Speed/Dist.
@@ -5652,12 +6911,15 @@ do
             cfg.AimTouchHipVisCheck=settings.StackAimHipVis==true
             cfg.AimTouchScopeVisCheck=settings.StackAimScopeVis==true
             cfg.AimTouchSniperVisCheck=settings.StackAimSniperVis==true
+            cfg.AimTouchSGVisCheck=settings.StackAimSGVis==true
             cfg.AimTouchHipIgKnock=settings.StackAimHipIgKnock==true
             cfg.AimTouchScopeIgKnock=settings.StackAimScopeIgKnock==true
             cfg.AimTouchSniperIgKnock=settings.StackAimSniperIgKnock==true
+            cfg.AimTouchSGIgKnock=settings.StackAimSGIgKnock==true
             cfg.AimTouchHipIgBot=settings.StackAimHipIgBot==true
             cfg.AimTouchScopeIgBot=settings.StackAimScopeIgBot==true
             cfg.AimTouchSniperIgBot=settings.StackAimSniperIgBot==true
+            cfg.AimTouchSGIgBot=settings.StackAimSGIgBot==true
         end
         if data then
             data.AimTouchHipBone=settings.StackAimHipBone
@@ -5684,13 +6946,20 @@ do
             data.AimTouchHipCond=settings.StackAimHipCond
             data.AimTouchScopeCond=settings.StackAimScopeCond
         end
+        -- Agar stack shotgun master off hai lekin legacy AimShotgun on hai
+        -- to SG engine fields manual/legacy values se hi bharne chahiye.
+        if cfg and not settings.StackAimSG and settings.AimShotgun then
+            cfg.AimTouchSGVisCheck=settings.ManualAimVisCheck==true
+            cfg.AimTouchSGIgKnock=settings.ManualAimIgKnock==true
+            cfg.AimTouchSGIgBot=settings.ManualAimIgBot==true
+        end
         F.AimLastClock=nil;F.AimDue=0
     end
     F.ApplyStackAim=applyStackAim
     F.SetStackToggle=function(key,enabled)
         if STACK_BOOLS[key]==nil then return false end
         local on=enabled==true or enabled==1
-        if settings[key]==on then F.AimSource="stack";settings.StackAimActive=true; return true end
+        if settings[key]==on then F.AimSource="stack";settings.StackAimActive=true;applyStackAim();return true end
         settings[key]=on
         F.AimSource="stack";settings.StackAimActive=true
         applyStackAim()
@@ -5702,7 +6971,7 @@ do
         local range=STACK_RANGES[key]
         if not range then return false end
         local v=number(value,range[1],range[2],settings[key])
-        if settings[key]==v then F.AimSource="stack";settings.StackAimActive=true; return true end
+        if settings[key]==v then F.AimSource="stack";settings.StackAimActive=true;applyStackAim();return true end
         settings[key]=v
         F.AimSource="stack";settings.StackAimActive=true
         applyStackAim()
@@ -5722,7 +6991,7 @@ do
             F.AimLastClock=nil;F.AimDue=0
             if _G.XthrlenState then _G.XthrlenState.offPitch=0;_G.XthrlenState.offYaw=0 end
         end
-        F.MarkDirty()
+        F.MarkDirty(true)
     end
     F.SetAimTarget=function(value)
         F.AimSource="old";settings.StackAimActive=false
@@ -5794,17 +7063,46 @@ do
     F.ApplyManualAim=function()
         local cfg=_G.XthrlenConfig
         local data=_G.XthrlenState and _G.XthrlenState.CustomTextData
-        local on=settings.AimShotgun
+        local on=settings.AimShotgun==true
+        -- Stack shotgun master active ho aur wahi latest source ho (ya legacy
+        -- shotgun off ho) to stack ke SG flags/values hi final hain. Warna
+        -- legacy/manual shotgun on hote hi uske manual values lagao.
+        local stackOwnsSG=settings.StackAimSG==true and (F.AimSource=="stack" or not on)
         if cfg then
-            cfg.AimTouchSGVisCheck = on and settings.ManualAimVisCheck or settings.AimVisCheck
-            cfg.AimTouchSGIgBot    = on and settings.ManualAimIgBot or settings.AimIgBot
-            cfg.AimTouchSGIgKnock  = on and settings.ManualAimIgKnock or settings.AimIgKnock
+            if stackOwnsSG then
+                cfg.AimTouchSGVisCheck=settings.StackAimSGVis==true
+                cfg.AimTouchSGIgBot=settings.StackAimSGIgBot==true
+                cfg.AimTouchSGIgKnock=settings.StackAimSGIgKnock==true
+            else
+                if on then
+                    cfg.AimTouchSGVisCheck = settings.ManualAimVisCheck==true
+                    cfg.AimTouchSGIgBot    = settings.ManualAimIgBot==true
+                    cfg.AimTouchSGIgKnock  = settings.ManualAimIgKnock==true
+                else
+                    cfg.AimTouchSGVisCheck = settings.AimVisCheck==true
+                    cfg.AimTouchSGIgBot    = settings.AimIgBot==true
+                    cfg.AimTouchSGIgKnock  = settings.AimIgKnock==true
+                end
+            end
         end
         if data then
-            data.AimTouchSGSpeed = on and settings.ManualAimSpeed or settings.AimSpeed
-            data.AimTouchSGFOV   = on and settings.ManualAimFOV or math.max(40,settings.AimFOV)
-            data.AimTouchSGDist  = on and settings.ManualAimDist or 30
-            data.AimTouchSGBone  = on and aimBoneCode(settings.ManualAimTarget) or 2
+            if stackOwnsSG then
+                data.AimTouchSGSpeed=settings.StackAimSGSpeed
+                data.AimTouchSGFOV=settings.StackAimSGFOV
+                data.AimTouchSGDist=settings.StackAimSGDist
+                data.AimTouchSGBone=settings.StackAimSGBone
+                data.AimTouchSGCond=settings.StackAimSGCond
+            elseif on then
+                data.AimTouchSGSpeed = settings.ManualAimSpeed
+                data.AimTouchSGFOV   = settings.ManualAimFOV
+                data.AimTouchSGDist  = settings.ManualAimDist
+                data.AimTouchSGBone  = aimBoneCode(settings.ManualAimTarget)
+            else
+                data.AimTouchSGSpeed = settings.AimSpeed
+                data.AimTouchSGFOV   = math.max(40,settings.AimFOV)
+                data.AimTouchSGDist  = 30
+                data.AimTouchSGBone  = 2
+            end
         end
         -- Stack tab ka shotgun section on ho to uske values hi final hain.
         if settings.StackAimSG and F.AimSource=="stack" and type(applyStackAim)=="function" then applyStackAim()
@@ -6075,6 +7373,9 @@ _G.XthrlenConfig.AimTouchHipIgBot      = _G.LunarFeatures.Settings.AimIgBot
 _G.XthrlenConfig.AimTouchScopeIgBot    = _G.LunarFeatures.Settings.AimIgBot
 _G.XthrlenConfig.AimTouchSniperIgBot   = _G.LunarFeatures.Settings.AimIgBot
 _G.XthrlenConfig.AimTouchSG            = _G.LunarFeatures.Settings.AimShotgun
+_G.XthrlenConfig.AimTouchSGVisCheck    = _G.LunarFeatures.Settings.AimVisCheck
+_G.XthrlenConfig.AimTouchSGIgKnock     = _G.LunarFeatures.Settings.AimIgKnock
+_G.XthrlenConfig.AimTouchSGIgBot       = _G.LunarFeatures.Settings.AimIgBot
 _G.XthrlenConfig.AimTouchSGAutoFire    = false
 _G.XthrlenConfig.AimTouchScopeSniper   = _G.LunarFeatures.Settings.AimSniperScope
 _G.XthrlenConfig.EspFovCircle          = false
@@ -6108,9 +7409,6 @@ if _G.LunarFeatures then
     _G.LunarFeatures.Settings.StackAimActive=true
     if type(_G.LunarFeatures.ApplyStackAim)=="function" then pcall(_G.LunarFeatures.ApplyStackAim) end
 end
-_G.XthrlenState.CustomTextData.AimTouchSGSpeed  = _G.LunarFeatures.Settings.AimSpeed
-_G.XthrlenState.CustomTextData.AimTouchSGFOV    = math.max(40,_G.LunarFeatures.Settings.AimFOV)
-_G.XthrlenState.CustomTextData.AimTouchSGDist   = 30
 
 -- V9.9: saved shotgun manual values (ya global defaults) apply karo.
 if _G.LunarFeatures.Settings.AimShotgun
@@ -7174,6 +8472,9 @@ _G.g_Botmater_VIPShotESP = _G.g_Botmater_VIPShotESP or {
     UpdateInterval = 1/60,
     TransformInterval = 0.033,
     MaxRendered = 10,
+    -- V1 edge-tracer arc centered behind the player: full 360 degrees,
+    -- so an enemy leaving the screen never loses its tracer line.
+    LineArcDegrees = 360.0,
     TracerThickness = 3.00,
     NameGap = 2.0,
     NameFontSize = 9,
@@ -7184,8 +8485,14 @@ _G.g_Botmater_VIPShotESP = _G.g_Botmater_VIPShotESP or {
 if (tonumber(_G.g_Botmater_VIPShotESP.TracerThickness) or 0) < 2.8 then
     _G.g_Botmater_VIPShotESP.TracerThickness = 3.00
 end
-if (tonumber(_G.g_Botmater_VIPShotESP.BehindLimit) or 0) < 1 then
-    _G.g_Botmater_VIPShotESP.BehindLimit = 16
+-- Off-screen V1 tracers stay active for every tracked enemy, not only the
+-- nearest 16. 128 covers a full 100-player match inside the scan range.
+if (tonumber(_G.g_Botmater_VIPShotESP.BehindLimit) or 0) < 128 then
+    _G.g_Botmater_VIPShotESP.BehindLimit = 128
+end
+local v1LineArc=tonumber(_G.g_Botmater_VIPShotESP.LineArcDegrees)
+if not v1LineArc or v1LineArc<360.0 then
+    _G.g_Botmater_VIPShotESP.LineArcDegrees = 360.0
 end
 -- ESP V1 settings remain independent from _G.VIPShotESP (ESP V2).
 
@@ -7208,6 +8515,7 @@ local g_Botmater_ShotESP = {
     Active={},
     Alive={},
     LastProjected={},
+    Seen={},
     RealCount = 0,
     BotCount = 0,
 }
@@ -7440,6 +8748,7 @@ local function g_Botmater_ESPResetWidgets()
     g_Botmater_ShotESP.Active={}
     g_Botmater_ShotESP.Alive={}
     g_Botmater_ShotESP.LastProjected={}
+    g_Botmater_ShotESP.Seen={}
     g_Botmater_ShotESP.RealCount=0;g_Botmater_ShotESP.BotCount=0
     g_Botmater_ShotESP.LastScanClock=-999
     g_Botmater_ShotESP.LastTransformClock=-999
@@ -7975,6 +9284,7 @@ local function g_Botmater_ESPPrune(active,alive)
     end
     for key in pairs(g_Botmater_ShotESP._BotCache or {}) do if not alive[key] then g_Botmater_ShotESP._BotCache[key]=nil end end
     for key in pairs(g_Botmater_ShotESP.LastProjected) do if not alive[key] then g_Botmater_ShotESP.LastProjected[key]=nil end end
+    for key in pairs(g_Botmater_ShotESP.Seen or {}) do if not alive[key] then g_Botmater_ShotESP.Seen[key]=nil end end
 end
 
 ESPShared.Events.Clearers[#ESPShared.Events.Clearers+1]=function(actor)
@@ -8018,71 +9328,30 @@ local function g_Botmater_CounterCreate()
     if not canvas or not g_Botmater_ESPValid(canvas) then return false end
 
     local W, H = g_Botmater_EnemyCounter.Width, g_Botmater_EnemyCounter.Height
-    local halfW = W * 0.5
-    -- V1 "Phantom Circuit": angular cut-corner cards, violet / acid-lime
-    -- neon rails, gold circuit bridge and live eight-segment count meters.
-    -- Meter colour keys keep their old names so the shared painter still works.
+    -- V1 counter: two small rounded translucent pills (red = real players,
+    -- green = bots) with plain centered white counts like the reference HUD.
     local palette={
-        PlayerBG=g_Botmater_ESPColor(0.015,0.010,0.035,0.94),
-        BotBG=g_Botmater_ESPColor(0.006,0.030,0.018,0.94),
-        LeftFill=g_Botmater_ESPColor(0.055,0.020,0.110,0.98),
-        RightFill=g_Botmater_ESPColor(0.012,0.085,0.035,0.98),
-        Red=g_Botmater_ESPColor(0.72,0.30,1.00,1.0),
-        RedDim=g_Botmater_ESPColor(0.20,0.07,0.32,1.0),
-        Cyan=g_Botmater_ESPColor(0.55,1.00,0.22,1.0),
-        CyanDim=g_Botmater_ESPColor(0.10,0.25,0.06,1.0),
-        Screen=g_Botmater_ESPColor(0.004,0.006,0.012,0.78),
-        Gloss=g_Botmater_ESPColor(1.00,1.00,1.00,0.075),
-        Spine=g_Botmater_ESPColor(0.010,0.012,0.020,1.0),
-        Silver=g_Botmater_ESPColor(0.86,0.92,1.00,0.72),
-        Gold=g_Botmater_ESPColor(1.00,0.70,0.16,1.0),
-        Ice=g_Botmater_ESPColor(0.36,0.94,1.00,1.0),
-        PlayerText=g_Botmater_ESPColor(1.00,0.84,1.00,1.0),
-        BotText=g_Botmater_ESPColor(0.82,1.00,0.62,1.0),
+        RedEdge=g_Botmater_ESPColor(0.82,0.03,0.04,1.0),
+        RedFill=g_Botmater_ESPColor(0.95,0.32,0.34,0.58),
+        GreenEdge=g_Botmater_ESPColor(0.04,0.82,0.12,1.0),
+        GreenFill=g_Botmater_ESPColor(0.36,0.95,0.42,0.55),
+        White=g_Botmater_ESPColor(1.00,1.00,1.00,1.0),
+        Shadow=g_Botmater_ESPColor(0.00,0.00,0.00,0.55),
+        PlayerText=g_Botmater_ESPColor(1.00,1.00,1.00,1.0),
+        BotText=g_Botmater_ESPColor(1.00,1.00,1.00,1.0),
     }
 
-    local Container, PlayerBG, BotBG, PlayerText, BotText = nil, nil, nil, nil, nil
+    local Container, PlayerText, BotText = nil, nil, nil
     pcall(function() Container = CGame:NewObjectFromPath("/Script/UMG.CanvasPanel", canvas) end)
     if not Container or not slua.isValid(Container) then return false end
-    pcall(function() PlayerBG = CGame:NewObjectFromPath("/Script/UMG.Border", Container) end)
-    pcall(function() BotBG = CGame:NewObjectFromPath("/Script/UMG.Border", Container) end)
     pcall(function() PlayerText = CGame:NewObjectFromPath("/Script/UMG.TextBlock", Container) end)
     pcall(function() BotText = CGame:NewObjectFromPath("/Script/UMG.TextBlock", Container) end)
-
-    if not PlayerBG or not BotBG or not PlayerText or not BotText
-        or not slua.isValid(PlayerBG) or not slua.isValid(BotBG)
-        or not slua.isValid(PlayerText) or not slua.isValid(BotText) then
+    if not PlayerText or not BotText or not slua.isValid(PlayerText) or not slua.isValid(BotText) then
         V1Cleanup.Retire(Container)
         return false
     end
 
-    pcall(function()
-        PlayerBG:SetBrushColor(palette.PlayerBG)
-        PlayerBG:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
-        BotBG:SetBrushColor(palette.BotBG)
-        BotBG:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
-    end)
-
-    local pbgSlot, bbgSlot = nil, nil
-    pcall(function() pbgSlot = Container:AddChildToCanvas(PlayerBG) end)
-    pcall(function() bbgSlot = Container:AddChildToCanvas(BotBG) end)
-    if not pbgSlot or not bbgSlot then
-        V1Cleanup.Retire(Container)
-        return false
-    end
-
-    pcall(function()
-        pbgSlot:SetAutoSize(false)
-        pbgSlot:SetPosition(g_Botmater_ESPV2(0, 0))
-        pbgSlot:SetSize(g_Botmater_ESPV2(halfW, H))
-        pbgSlot:SetZOrder(0)
-        bbgSlot:SetAutoSize(false)
-        bbgSlot:SetPosition(g_Botmater_ESPV2(halfW, 0))
-        bbgSlot:SetSize(g_Botmater_ESPV2(halfW, H))
-        bbgSlot:SetZOrder(0)
-    end)
-
-    local function addAccent(x, y, w, h, color, z)
+    local function addRect(x, y, w, h, color, z)
         local bar = nil
         pcall(function() bar = CGame:NewObjectFromPath("/Script/UMG.Border", Container) end)
         if not bar or not slua.isValid(bar) then return nil end
@@ -8099,84 +9368,60 @@ local function g_Botmater_CounterCreate()
         return bar
     end
 
-    -- Angular chamfered cards: narrow top/bottom bands make cut corners,
-    -- while the wide middle gives each readout a solid glass screen.
-    local steps=8
-    local band=(H-2.0)/steps
-    for i=1,steps do
-        local y=1.0+(i-1)*band
-        local inset=0.0
-        if i==1 or i==steps then inset=5.0
-        elseif i==2 or i==steps-1 then inset=2.5 end
-        local cardW=halfW-inset*2
-        addAccent(inset,y,cardW,band+0.12,
-            g_vipserver_ESPScaleColor(palette.LeftFill,0.78+(i/steps)*0.34,1.0),1)
-        addAccent(halfW+inset,y,cardW,band+0.12,
-            g_vipserver_ESPScaleColor(palette.RightFill,0.78+(i/steps)*0.34,1.0),1)
+    -- Horizontal strips approximate a smooth rounded-rectangle silhouette.
+    local function roundedRows(w, h)
+        local c = math.min(2.0, h * 0.06)
+        local a = math.min(3.0, h * 0.09)
+        local b = math.min(3.0, h * 0.09)
+        return {
+            { y = 0.0, h = c, inset = w * 0.120 },
+            { y = c, h = a, inset = w * 0.065 },
+            { y = c + a, h = b, inset = w * 0.030 },
+            { y = c + a + b, h = h - 2.0 * (c + a + b), inset = w * 0.008 },
+            { y = h - (c + a + b), h = b, inset = w * 0.030 },
+            { y = h - (c + a), h = a, inset = w * 0.065 },
+            { y = h - c, h = c, inset = w * 0.120 },
+        }
     end
 
-    -- Dark inset screens with a thin glass sweep.
-    addAccent(9,7,halfW-18,H-15,palette.Screen,2)
-    addAccent(halfW+9,7,halfW-18,H-15,palette.Screen,2)
-    addAccent(9,7,halfW-18,(H-15)*0.38,palette.Gloss,3)
-    addAccent(halfW+9,7,halfW-18,(H-15)*0.38,palette.Gloss,3)
+    local PILL_W, GAP = 58.0, 10.0
+    local pairW = PILL_W * 2.0 + GAP
+    local leftX = (W - pairW) * 0.5
+    local rightX = leftX + PILL_W + GAP
 
-    -- Segmented neon top rails: violet for REAL, acid lime for BOT.
-    local seg=(halfW-22)/3
-    for i=1,3 do
-        local sx=11+(i-1)*(seg+3)
-        addAccent(sx,3.4,seg,2.0,palette.Red,3)
-        addAccent(halfW+sx,3.4,seg,2.0,palette.Cyan,3)
+    local function drawPill(x, edgeColor, fillColor)
+        local rows = roundedRows(PILL_W, H)
+        for _, row in ipairs(rows) do
+            addRect(x + row.inset, row.y, PILL_W - row.inset * 2.0, row.h + 0.08, edgeColor, 1)
+        end
+        local innerX, innerY = x + 2.0, 2.0
+        local innerW, innerH = PILL_W - 4.0, H - 4.0
+        local innerRows = roundedRows(innerW, innerH)
+        for _, row in ipairs(innerRows) do
+            addRect(innerX + row.inset, innerY + row.y,
+                innerW - row.inset * 2.0, row.h + 0.08, fillColor, 2)
+        end
     end
+    drawPill(leftX, palette.RedEdge, palette.RedFill)
+    drawPill(rightX, palette.GreenEdge, palette.GreenFill)
 
-    -- Circuit chevrons down both outer edges.
-    for i=1,4 do
-        local y=11+i*4.6
-        local w=9.0-i*1.5
-        addAccent(5+i*1.4,y,w,1.5,palette.Red,3)
-        addAccent(halfW-5-i*1.4-w,y,w,1.5,palette.Silver,3)
-        addAccent(halfW+5+i*1.4,y,w,1.5,palette.Cyan,3)
-        addAccent(W-5-i*1.4-w,y,w,1.5,palette.Gold,3)
-    end
-
-    -- Floating circuit bridge with gold contacts and an ice index mark.
-    addAccent(halfW-2.4,2.0,4.8,H-4,palette.Spine,3)
-    addAccent(halfW-2.4,5.0,1.2,H-10,palette.Gold,4)
-    addAccent(halfW+1.2,5.0,1.2,H-10,palette.Ice,4)
-    addAccent(halfW-4.0,H*0.5-1.5,8.0,3.0,palette.Gold,4)
-
-    -- Live eight-segment meters: exact count lights the bars.
-    local realMeter,botMeter={},{}
-    local meterStep=(halfW-22-7*2)/8
-    for i=1,8 do
-        local mx=11+(i-1)*(meterStep+2)
-        local lhs=addAccent(mx,H-7.6,meterStep,2.0,palette.RedDim,4)
-        local rhs=addAccent(halfW+mx,H-7.6,meterStep,2.0,palette.CyanDim,4)
-        if lhs then realMeter[#realMeter+1]=lhs end
-        if rhs then botMeter[#botMeter+1]=rhs end
-    end
-    addAccent(5,5,2,2,palette.Gold,4)
-    addAccent(halfW-7,5,2,2,palette.Ice,4)
-    addAccent(halfW+5,5,2,2,palette.Gold,4)
-    addAccent(W-7,5,2,2,palette.Ice,4)
-
-    local textScale=math.max(g_Botmater_EnemyCounter.FontScale,1.38)
+    local textScale = 1.42
     pcall(function()
-        PlayerText:SetText("REAL: 0")
-        BotText:SetText("BOT: 0")
+        PlayerText:SetText("0")
+        BotText:SetText("0")
         if PlayerText.SetJustification then PlayerText:SetJustification(1) end
         if BotText.SetJustification then BotText:SetJustification(1) end
-        g_vipserver_ESPSetFont(PlayerText,g_Botmater_EnemyCounter.FontSize,0)
-        g_vipserver_ESPSetFont(BotText,g_Botmater_EnemyCounter.FontSize,0)
-        PlayerText:SetRenderTransformPivot(g_Botmater_ESPV2(0.5,0.5))
-        BotText:SetRenderTransformPivot(g_Botmater_ESPV2(0.5,0.5))
-        PlayerText:SetRenderScale(g_Botmater_ESPV2(textScale,textScale))
-        BotText:SetRenderScale(g_Botmater_ESPV2(textScale,textScale))
+        g_vipserver_ESPSetFont(PlayerText, g_Botmater_EnemyCounter.FontSize, 0)
+        g_vipserver_ESPSetFont(BotText, g_Botmater_EnemyCounter.FontSize, 0)
+        PlayerText:SetRenderTransformPivot(g_Botmater_ESPV2(0.5, 0.5))
+        BotText:SetRenderTransformPivot(g_Botmater_ESPV2(0.5, 0.5))
+        PlayerText:SetRenderScale(g_Botmater_ESPV2(textScale, textScale))
+        BotText:SetRenderScale(g_Botmater_ESPV2(textScale, textScale))
         PlayerText:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
         BotText:SetWidgetVisibility(UEnums.ESlateVisibility.SelfHitTestInvisible)
     end)
-    g_vipserver_ESPApplyTextShadow(PlayerText)
-    g_vipserver_ESPApplyTextShadow(BotText)
+    g_vipserver_ESPApplyTextShadow(PlayerText, palette.Shadow)
+    g_vipserver_ESPApplyTextShadow(BotText, palette.Shadow)
 
     g_Botmater_CounterTextColor(PlayerText, palette.PlayerText)
     g_Botmater_CounterTextColor(BotText, palette.BotText)
@@ -8188,7 +9433,7 @@ local function g_Botmater_CounterCreate()
         pcall(function()
             ptSlot:SetAutoSize(true)
             ptSlot:SetAlignment(g_Botmater_ESPV2(0.5, 0.5))
-            ptSlot:SetPosition(g_Botmater_ESPV2(halfW * 0.5, H * 0.42))
+            ptSlot:SetPosition(g_Botmater_ESPV2(leftX + PILL_W * 0.5, H * 0.5))
             ptSlot:SetZOrder(5)
         end)
     end
@@ -8196,7 +9441,7 @@ local function g_Botmater_CounterCreate()
         pcall(function()
             btSlot:SetAutoSize(true)
             btSlot:SetAlignment(g_Botmater_ESPV2(0.5, 0.5))
-            btSlot:SetPosition(g_Botmater_ESPV2(halfW + halfW * 0.5, H * 0.42))
+            btSlot:SetPosition(g_Botmater_ESPV2(rightX + PILL_W * 0.5, H * 0.5))
             btSlot:SetZOrder(5)
         end)
     end
@@ -8215,12 +9460,12 @@ local function g_Botmater_CounterCreate()
 
     g_Botmater_EnemyCounter.Container = Container
     g_Botmater_EnemyCounter.Slot = mainSlot
-    g_Botmater_EnemyCounter.PlayerBG = PlayerBG
-    g_Botmater_EnemyCounter.BotBG = BotBG
+    g_Botmater_EnemyCounter.PlayerBG = nil
+    g_Botmater_EnemyCounter.BotBG = nil
     g_Botmater_EnemyCounter.PlayerText = PlayerText
     g_Botmater_EnemyCounter.BotText = BotText
-    g_Botmater_EnemyCounter.RealMeter = realMeter
-    g_Botmater_EnemyCounter.BotMeter = botMeter
+    g_Botmater_EnemyCounter.RealMeter = {}
+    g_Botmater_EnemyCounter.BotMeter = {}
     g_Botmater_EnemyCounter.MeterPalette = palette
     g_Botmater_EnemyCounter._LastPlayers = -1
     g_Botmater_EnemyCounter._LastBots = -1
@@ -8233,6 +9478,7 @@ local function g_Botmater_CounterCreate()
 end
 
 local function g_Botmater_CounterUpdatePosition(pc)
+
     local slot = g_Botmater_EnemyCounter.Slot
     if not slot or not slua.isValid(slot) then return end
     if not pc or not g_Botmater_ESPValid(pc) then return end
@@ -8291,32 +9537,16 @@ local function g_Botmater_CounterSetCounts(realCount, botCount)
     if g_Botmater_EnemyCounter._LastPlayers ~= realCount
         and g_Botmater_EnemyCounter.PlayerText and slua.isValid(g_Botmater_EnemyCounter.PlayerText) then
         local ok, applied = pcall(function()
-            return g_Botmater_EnemyCounter.PlayerText:SetText(string.format("REAL: %d", realCount)) ~= false
+            return g_Botmater_EnemyCounter.PlayerText:SetText(string.format("%d", realCount)) ~= false
         end)
         if ok and applied then g_Botmater_EnemyCounter._LastPlayers = realCount end
     end
     if g_Botmater_EnemyCounter._LastBots ~= botCount
         and g_Botmater_EnemyCounter.BotText and slua.isValid(g_Botmater_EnemyCounter.BotText) then
         local ok, applied = pcall(function()
-            return g_Botmater_EnemyCounter.BotText:SetText(string.format("BOT: %d", botCount)) ~= false
+            return g_Botmater_EnemyCounter.BotText:SetText(string.format("%d", botCount)) ~= false
         end)
         if ok and applied then g_Botmater_EnemyCounter._LastBots = botCount end
-    end
-    local palette=g_Botmater_EnemyCounter.MeterPalette
-    if palette then
-        local state=g_Botmater_EnemyCounter
-        local function paintMeter(widgets,count,litColor,dimColor,cacheKey)
-            local lit=math.min(#widgets,math.max(0,math.floor(tonumber(count) or 0)))
-            if state[cacheKey]==lit then return end
-            for i,widget in ipairs(widgets) do
-                if slua.isValid(widget) then
-                    pcall(function() widget:SetBrushColor(i<=lit and litColor or dimColor) end)
-                end
-            end
-            state[cacheKey]=lit
-        end
-        paintMeter(state.RealMeter or {},realCount,palette.Red,palette.RedDim,"MeterRealLit")
-        paintMeter(state.BotMeter or {},botCount,palette.Cyan,palette.CyanDim,"MeterBotLit")
     end
 end
 
@@ -8364,12 +9594,17 @@ local function g_Botmater_ESPRenderActor(item,pc,opt,origin,now)
             state.Active[key]=true
         else
             state.LastProjected[key]=nil
+            -- Never leave the old on-screen tracer frozen at its last spot:
+            -- the edge pass draws the behind/side marker instead.
+            local line=state.Lines[key]
+            if line then g_Botmater_ESPHide(line) end
         end
         return
     end
     local anchor=head or feet
     if not anchor then return end
     state.Active[key]=true;state.LastProjected[key]=now
+    state.Seen=state.Seen or {};state.Seen[key]=true
     -- Visible again: clear the edge marker from the 360-degree awareness pass.
     local oldBehind=state.BehindLines[key]
     if oldBehind then g_Botmater_ESPDestroyWidgetData(oldBehind);state.BehindLines[key]=nil end
@@ -8399,6 +9634,56 @@ local function g_Botmater_ESPRenderActor(item,pc,opt,origin,now)
     elseif line then g_Botmater_ESPHide(line) end
 end
 
+local function g_Botmater_ESPEnsureEdgeWidget(registry,key,color)
+    local data=registry[key]
+    if data and (data.Broken or not g_Botmater_ESPValid(data.Widget)
+        or not g_Botmater_ESPValid(data.Slot)) then
+        g_Botmater_ESPDestroyWidgetData(data)
+        registry[key]=nil
+        data=nil
+    end
+    if not data then
+        data=g_Botmater_ESPCreateLine(color)
+        registry[key]=data
+    end
+    if data and data.ColorKey~=color then
+        local ok=pcall(function() data.Widget:SetBrushColor(color) end)
+        if ok then data.ColorKey=color end
+    end
+    return data
+end
+
+local function g_Botmater_ESPEdgeFallback(pc,state)
+    local ok,minX,minY,maxX,maxY=pcall(ESPShared.CanvasBounds,pc,state)
+    if ok and ESPShared.Finite(minX) and ESPShared.Finite(minY)
+        and ESPShared.Finite(maxX) and ESPShared.Finite(maxY)
+        and maxX-minX>2.0 and maxY-minY>2.0 then
+        return maxX-16.0,(minY+maxY)*0.5
+    end
+    return 1200.0,540.0
+end
+
+local function g_Botmater_ESPDrawEdgeMarker(pc,item,state,origin,lineArc)
+    local c,key=item.Character,item.Key
+    local ok,ex,ey=pcall(ESPShared.BehindEdge,pc,c,state,lineArc)
+    if not ok or not ESPShared.Finite(ex) or not ESPShared.Finite(ey) then
+        -- A single failed edge calculation must not kill this tracer or abort
+        -- the remaining off-screen enemies.
+        ex,ey=g_Botmater_ESPEdgeFallback(pc,state)
+    end
+    state.Active[key]=true
+    local color=item.IsBot and ESPShared.BehindColors.Bot or ESPShared.BehindColors.Real
+    local line=g_Botmater_ESPEnsureEdgeWidget(state.BehindLines,key,color)
+    local tick=g_Botmater_ESPEnsureEdgeWidget(state.BehindTicks,key,color)
+    if line then
+        g_Botmater_ESPDrawLine(line,origin.X,origin.Y,ex,ey,2.4)
+    end
+    if tick then
+        g_Botmater_ESPDrawLine(tick,ex-5.0,ey,ex+5.0,ey,2.6)
+    end
+    return line~=nil or tick~=nil
+end
+
 local function g_Botmater_ESPDrawCandidates(pc,opt,now)
     local state=g_Botmater_ShotESP
     local origin=g_Botmater_GetLineOrigin(pc)
@@ -8413,40 +9698,45 @@ local function g_Botmater_ESPDrawCandidates(pc,opt,now)
         end
     end
 
-    -- 360-degree pass: edge tracers for behind-camera enemies are not capped by
-    -- the nearest-target render budget.
+    -- 360-degree pass: every tracked enemy keeps an edge tracer even outside
+    -- the nearest-target render budget. Each actor is isolated so one bad
+    -- widget or projection can never abort the remaining lines.
     if opt.Line then
-        local behindLimit=math.floor(ESPShared.SafeNumber(_G.g_Botmater_VIPShotESP.BehindLimit,12,1,32))
+        local behindLimit=math.floor(ESPShared.SafeNumber(_G.g_Botmater_VIPShotESP.BehindLimit,128,1,128))
+        local lineArc=ESPShared.SafeNumber(_G.g_Botmater_VIPShotESP.LineArcDegrees,360,0,360)
+        if lineArc<359.999 then lineArc=360.0 end
         local drawn=0
         for _,item in ipairs(state.Enemies) do
-            if drawn>=behindLimit then break end
             local c,key=item.Character,item.Key
-            local _,_,onScreen=ESPShared.Events.Project(pc,c,state)
-            if not onScreen then
-                local ex,ey=ESPShared.BehindEdge(pc,c,state)
-                if ex then
-                    drawn=drawn+1
+            local stale=state.Lines[key]
+            local existing=state.BehindLines[key] or state.BehindTicks[key]
+            local ok,err=pcall(function()
+                local okProj,_,_,onScreen,reason=pcall(ESPShared.Events.Project,pc,c,state)
+                if okProj and onScreen then return end
+                if not okProj then reason="projection_error" end
+                local last=state.LastProjected[key]
+                local grace=reason=="unavailable" and last and now>=last and now-last<=0.08
+                if grace and stale then
+                    -- Preserve the existing on-screen line through a short
+                    -- native projection failure instead of dropping it.
                     state.Active[key]=true
-                    local color=item.IsBot and ESPShared.BehindColors.Bot or ESPShared.BehindColors.Real
-                    local line=state.BehindLines[key]
-                    if not line or line.Broken or not g_Botmater_ESPValid(line.Widget) then
-                        if not g_Botmater_ESPDestroyWidgetData(line) then return end
-                        line=g_Botmater_ESPCreateLine(color);state.BehindLines[key]=line
-                    elseif line.ColorKey~=color then
-                        pcall(function() line.Widget:SetBrushColor(color) end)
-                    end
-                    if line then line.ColorKey=color end
-                    local tick=state.BehindTicks[key]
-                    if not tick or tick.Broken or not g_Botmater_ESPValid(tick.Widget) then
-                        if not g_Botmater_ESPDestroyWidgetData(tick) then return end
-                        tick=g_Botmater_ESPCreateLine(color);state.BehindTicks[key]=tick
-                    elseif tick.ColorKey~=color then
-                        pcall(function() tick.Widget:SetBrushColor(color) end)
-                    end
-                    if tick then tick.ColorKey=color end
-                    if line then g_Botmater_ESPDrawLine(line,origin.X,origin.Y,ex,ey,2.4) end
-                    if tick then g_Botmater_ESPDrawLine(tick,ex-5.0,ey,ex+5.0,ey,2.6) end
+                    return
                 end
+                if stale then g_Botmater_ESPHide(stale) end
+                local tag=state.Names[key]
+                if tag then g_Botmater_ESPHide(tag) end
+                -- Edge tracers belong only to enemies that actually appeared
+                -- on screen before leaving it. Never-visible far enemies must
+                -- not create phantom corner lines.
+                if state.Seen and state.Seen[key] and (drawn<behindLimit or existing) then
+                    if g_Botmater_ESPDrawEdgeMarker(pc,item,state,origin,lineArc) then
+                        drawn=drawn+1
+                    end
+                end
+            end)
+            if not ok then
+                local f=_G.LunarFeatures
+                if f and f.Error then f.Error("V1.Edge",err) end
             end
         end
     end
@@ -8720,6 +10010,8 @@ do
     F.Pump=function(now)
         F.TimerClock=g_vipserver_ShotESP.TimerClock
         now=now or F.Now()
+        -- Live bottom-left name/expiry overlay (self-throttled to 1 sec).
+        if _G.g_vipserver_OverlayTick then pcall(_G.g_vipserver_OverlayTick) end
         if F.V1 and F.V1.Cleanup then F.V1.Cleanup.Pump(now) end
         local login=_G.LunarLoginRuntime
         if login and login.NeedsUpdate and (not F.LoginDue or now>=F.LoginDue or now<(F.LoginLastClock or now)) then
@@ -8869,19 +10161,19 @@ local function g_vipserver_SavedNumber(payload,key)
 end
 function _G.g_vipserver_LoadExtraSettings()
     local F=_G.LunarFeatures
-    local paths={}
-    if F and F.SettingsReadPath then paths[1]=F.SettingsReadPath end
+    local paths, seen={}, {}
+    local function add(path)
+        path=g_vipserver_ESPNormalizeSettingsPath(path)
+        if type(path)=="string" and path~="" and not seen[path] then seen[path]=true;paths[#paths+1]=path end
+    end
+    if F and F.SettingsReadPath then add(F.SettingsReadPath) end
     for _,path in ipairs(g_vipserver_ESPSettingsPaths()) do
-        paths[#paths+1]=path:gsub("VIP_SERVER_UMG_ESP_settings.lua$","VIP_SERVER_FEATURES_V3_settings.lua")
+        add(path:gsub("VIP_SERVER_UMG_ESP_settings.lua$","VIP_SERVER_FEATURES_V3_settings.lua"))
     end
     local payload=nil
     for _,path in ipairs(paths) do
-        local ok,file=pcall(io.open,path,"r")
-        if ok and file then
-            local readOK,text=pcall(function() return file:read("*a") end)
-            pcall(function() file:close() end)
-            if readOK and type(text)=="string" and text~="" then payload=text;break end
-        end
+        payload=g_vipserver_ESPReadSettingsPayload(path,true)
+        if payload then break end
     end
     if not payload then return false end
 
@@ -8902,6 +10194,11 @@ _G.__VIPShotFastRunner = g_vipserver_FastRunnerToken
 local function g_vipserver_FastTick()
     if _G.__VIPShotFastRunner ~= g_vipserver_FastRunnerToken then return end
     g_vipserver_EnsureHackMenu()
+    -- Retry/flush pending feature settings even while the menu is open or
+    -- the ESP pump is idle, so slider/toggle changes are never lost.
+    local F=_G.LunarFeatures
+    if F and F.Dirty and F.Save then pcall(F.Save,true) end
+    if _G.g_vipserver_OverlayTick then pcall(_G.g_vipserver_OverlayTick) end
     local render=_G.__VIPShotESPRunner
     if not render or not render.Due then pcall(g_vipserver_ApplyiPadView) end
 end
@@ -9064,10 +10361,16 @@ local function FeedbackDetectGame()
   }
   local blob = table.concat(candidates, " ")
   -- Probe installed package dirs to confirm the actual game.
-  for _,entry in ipairs(dirs) do
-    local probe = "/storage/emulated/0/Android/data/"..entry[1].."/files/"
-    local f = io.open(probe.."probe.tmp","w")
-    if f then f:close();os.remove(probe.."probe.tmp");blob=blob.." "..entry[1] end
+  if io and type(io.open) == "function" then
+    for _,entry in ipairs(dirs) do
+      local probe = "/storage/emulated/0/Android/data/"..entry[1].."/files/"
+      local probeOK, f = pcall(io.open, probe.."probe.tmp", "w")
+      if probeOK and f then
+        pcall(function() f:close() end)
+        pcall(function() if os and os.remove then os.remove(probe.."probe.tmp") end end)
+        blob=blob.." "..entry[1]
+      end
+    end
   end
   blob=blob:lower()
   if blob:find("ponos") or blob:find("bgmi") then return "BGMI" end
@@ -9087,19 +10390,26 @@ local function FeedbackDetectBits()
     if len<=8 then return 32 end
   end
   -- Fallback: LuaJIT check.
-  if jit and jit.arch then
-    local arch=tostring(jit.arch):lower()
+  local jitlib = rawget(_G, "jit")
+  if type(jitlib) == "table" and jitlib.arch then
+    local arch=tostring(jitlib.arch):lower()
     if arch:find("64") then return 64 end
     if arch:find("32") or arch:find("arm") then return 32 end
   end
   return 0
 end
 local function FeedbackLog(Msg)
-  print(string.format("[ZAK] [%s] %s", os.date("%H:%M:%S"), tostring(Msg)))
+  local ok, ts = pcall(function() return (os and os.date) and os.date("%H:%M:%S") or "--:--:--" end)
+  if not ok or not ts then ts = "--:--:--" end
+  if print then
+    pcall(print, string.format("[ZAK] [%s] %s", tostring(ts), tostring(Msg)))
+  end
 end
 
-FeedbackSystem.GameName = FeedbackDetectGame()
-FeedbackSystem.Bits = FeedbackDetectBits()
+local okDetectGame, detectedGame = pcall(FeedbackDetectGame)
+FeedbackSystem.GameName = (okDetectGame and detectedGame) or "Unknown"
+local okDetectBits, detectedBits = pcall(FeedbackDetectBits)
+FeedbackSystem.Bits = (okDetectBits and detectedBits) or 0
 FeedbackLog("Detected game: "..FeedbackSystem.GameName.." | arch: "..tostring(FeedbackSystem.Bits).."bit")
 
 local function FeedbackBase64Encode(Data)
@@ -9169,17 +10479,15 @@ local function FeedbackSendFeedback(ScreenshotPath, Kills, Rating, SegmentLevel)
       end
       if 0 < #ImageData then
         local Uid = "unknown"
-        if DataMgr then
-          if DataMgr.roleData then
-            if DataMgr.roleData.uid then
-              Uid = tostring(DataMgr.roleData.uid)
-            end
-          end
+        local roleData = DataMgr and DataMgr.roleData
+        if roleData and roleData.uid and tostring(roleData.uid) ~= "" then
+          Uid = tostring(roleData.uid)
         else
-          -- NOTE: upstream bug: _G._NTH_UK is never assigned anywhere in the
-          -- mod, so this DataMgr-less fallback can never produce a uid.
-          if _G._NTH_UK then
-            Uid = tostring(_G._NTH_UK)
+          -- Fallback chain for builds where DataMgr/roleData is not exposed yet.
+          local fallbackUid = _G._NTH_UK or _G._NTH_UID or _G.NTH_UID
+            or (roleData and (roleData.user_id or roleData.userId or roleData.openid))
+          if fallbackUid ~= nil and tostring(fallbackUid) ~= "" then
+            Uid = tostring(fallbackUid)
           end
         end
         Kills = tonumber(Kills) or 0
@@ -9239,12 +10547,10 @@ local function FeedbackSendFeedback(ScreenshotPath, Kills, Rating, SegmentLevel)
         local Headers = {
           ["Content-Type"] = "application/x-www-form-urlencoded"
         }
-        -- NOTE: upstream bug: this Post callback receives the response body in
-        -- arg 2 and the HTTP status code in arg 3 (cf. the mod's other Post
-        -- handlers), but it tests arg 3 for the JSON body, so the success
-        -- notification can never fire.
+        -- Post callback args: (bSuccess, Content=body, ResponseCode=status, ErrMsg).
         HttpManager:Post(Url, Headers, Body, nil, function(bSuccess, Content, ResponseCode, ErrMsg)
-          local bodyStr = tostring(Content or ResponseCode or "")
+          local bodyStr = tostring((type(Content) == "string" and Content ~= "") and Content
+            or ResponseCode or ErrMsg or "")
           if bSuccess and bodyStr:find('"status":%s*true') then
             if _G.NTHMODNotify then
               _G.NTHMODNotify("[ZAK] Send ok! (Kills: " .. tostring(Kills) .. ")")
@@ -9446,20 +10752,15 @@ local function FeedbackProcessWin(killCount)
             if hiddenUI.view then
               if type(hiddenUI.view.SetVisibility) == "function" then
                 hiddenUI.view:SetVisibility(0)
-              end
-            else
-              -- NOTE: upstream bug: unreachable else; the same hiddenUI.view test is made above, so the UIRoot and ShowUI restore paths never run.
-              if hiddenUI.view then
-                if hiddenUI.view.UIRoot then
-                  if type(hiddenUI.view.UIRoot.SetVisibility) == "function" then
-                    hiddenUI.view.UIRoot:SetVisibility(0)
-                  end
+              elseif hiddenUI.view.UIRoot then
+                if type(hiddenUI.view.UIRoot.SetVisibility) == "function" then
+                  hiddenUI.view.UIRoot:SetVisibility(0)
                 end
-              else
-                if _G.UIManager.ShowUI then
-                  _G.UIManager.ShowUI(hiddenUI.config)
-                end
+              elseif _G.UIManager.ShowUI then
+                _G.UIManager.ShowUI(hiddenUI.config)
               end
+            elseif _G.UIManager.ShowUI then
+              _G.UIManager.ShowUI(hiddenUI.config)
             end
           end)
         end
@@ -9468,14 +10769,15 @@ local function FeedbackProcessWin(killCount)
     end)
   end
   toggleUI(true)
-  pcall(function()
+  local bCaptureOk, CaptureErr = pcall(function()
     local ScreenshotMaker = import("ScreenshotMaker")
     if not ScreenshotMaker then
+      toggleUI(false)
       return
     end
     local saveDirs = {}
     pcall(function()
-      local homeDir = os.getenv("HOME")
+      local homeDir = os and os.getenv and os.getenv("HOME")
       if homeDir and homeDir ~= "" then
         table.insert(saveDirs, homeDir .. "/Documents/ShadowTrackerExtra/Saved/")
       end
@@ -9492,25 +10794,44 @@ local function FeedbackProcessWin(killCount)
       table.insert(saveDirs, "/storage/emulated/0/Android/data/" .. packageName .. "/files/UE4Game/ShadowTrackerExtra/ShadowTrackerExtra/Saved/")
     end
     local saveDir = saveDirs[1]
-    for _, candidateDir in ipairs(saveDirs) do
-      local probeFile = io.open(candidateDir .. "t.tmp", "w")
-      if probeFile then
-        probeFile:close()
-        os.remove(candidateDir .. "t.tmp")
-        saveDir = candidateDir
-        break
+    if io and type(io.open) == "function" then
+      for _, candidateDir in ipairs(saveDirs) do
+        local probeOK, probeFile = pcall(io.open, candidateDir .. "t.tmp", "w")
+        if probeOK and probeFile then
+          pcall(function() probeFile:close() end)
+          pcall(function() if os and os.remove then os.remove(candidateDir .. "t.tmp") end end)
+          saveDir = candidateDir
+          break
+        end
       end
+    end
+    if not saveDir then
+      toggleUI(false)
+      return
     end
     local imagePath = saveDir .. string.format("akwin_%s.jpg", os.time())
     local ui_util = require("client.common.ui_util")
     local GameInstance = ui_util.GetGameInstance()
     if not GameInstance then
+      toggleUI(false)
       return
     end
     local time_ticker = package.loaded["common.time_ticker"] or require("common.time_ticker")
+    if not (time_ticker and time_ticker.AddTimerOnce) then
+      toggleUI(false)
+      return
+    end
     GameInstance.EnginePreTick:Add(function()
-      local madePath = ScreenshotMaker.MakePictureByName(imagePath, true)
-      GameInstance.EnginePreTick:Clear()
+      local madePath
+      local bMakeOk, MakeErr = pcall(function()
+        madePath = ScreenshotMaker.MakePictureByName(imagePath, true)
+      end)
+      pcall(function() GameInstance.EnginePreTick:Clear() end)
+      if not bMakeOk then
+        toggleUI(false)
+        FeedbackLog("MakePictureByName error: " .. tostring(MakeErr))
+        return
+      end
       local capturedPath = madePath
       if not madePath or madePath == "" then
         capturedPath = imagePath
@@ -9531,10 +10852,12 @@ local function FeedbackProcessWin(killCount)
           time_ticker.AddTimerOnce(2.0, function()
             local fileSize = 0
             pcall(function()
-              local file = io.open(capturedPath, "rb")
-              if file then
-                fileSize = #(file:read("*a") or "")
-                file:close()
+              if io and type(io.open) == "function" then
+                local file = io.open(capturedPath, "rb")
+                if file then
+                  fileSize = #(file:read("*a") or "")
+                  file:close()
+                end
               end
             end)
             if 0 < fileSize then
@@ -9559,6 +10882,10 @@ local function FeedbackProcessWin(killCount)
       time_ticker.AddTimerOnce(1, N_T_H_U_Y_2_0_0_4_1)
     end)
   end)
+  if not bCaptureOk then
+    toggleUI(false)
+    FeedbackLog("Capture setup error: " .. tostring(CaptureErr))
+  end
 end
 
 FeedbackSystem.N_T_H_U_Y_2_0_0_4_2 = FeedbackProcessWin
